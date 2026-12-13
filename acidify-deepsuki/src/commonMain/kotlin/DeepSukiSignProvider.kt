@@ -20,6 +20,12 @@ import kotlin.time.Duration.Companion.seconds
 private const val CMD_ESTABLISH_SHARE_KEY = "trpc.o3.ecdh_access.EcdhAccess.SsoEstablishShareKey"
 private const val CMD_SSO_REPORT = "trpc.o3.report.Report.SsoReport"
 
+// 只有这两个命令才需要携带 A2/D2 走 Protocol 12 (D2Auth + WithD2Key)
+private val a2BoundChannelCommands = setOf(
+    "trpc.o3.ecdh_access.EcdhAccess.SsoSecureA2Establish",
+    "trpc.o3.ecdh_access.EcdhAccess.SsoSecureA2Access",
+)
+
 private val securityKeyEstablishmentCommands = setOf(
     "trpc.o3.ecdh_access.EcdhAccess.SsoSecureA2Establish",
     CMD_ESTABLISH_SHARE_KEY,
@@ -27,12 +33,6 @@ private val securityKeyEstablishmentCommands = setOf(
     "trpc.o3.ecdh_access.EcdhAccess.SsoSecureA2Access",
 )
 
-/**
- * [SecurityChannelSignProvider] implementation backed by a self-hosted DeepSuki-QSign server.
- *
- * Handles standard packet signing (`POST /sign`) and relays the bidirectional `trpc.o3.*`
- * security channel (`/channel/session`, `/channel/complete`, `/channel/poll`, `/channel/close`).
- */
 public class DeepSukiSignProvider(
     public val url: String,
     public val token: String = "",
@@ -83,6 +83,13 @@ public class DeepSukiSignProvider(
     private val activeRequestIds = mutableSetOf<Long>()
     private val deferredAuthenticatedRequests = mutableListOf<QSignChannelRequest>()
 
+    // 自动从固定的 guid (machineId) 派生稳定的 36 位 hex QIMEI，无需改上游配置代码
+    private fun resolveQimei(machineId: String): String =
+        qimei.ifBlank {
+            val clean = machineId.lowercase()
+            if (clean.length >= 32) clean + clean.take(4) else clean
+        }
+
     public override fun attach(transport: SecurityChannelTransport, scope: CoroutineScope) {
         this.transport = transport
         this.scope = scope
@@ -98,15 +105,18 @@ public class DeepSukiSignProvider(
             return null
         }
 
-        val effectiveUin = request.uin.takeIf { it != 0L } ?: fallbackUin
+        val effectiveUin = request.uin.takeIf { it != 0L }
+            ?: transport?.uin?.takeIf { it != 0L }
+            ?: fallbackUin
+        val machineId = request.guid.toHexString()
         val resp = api.sign(
             QSignRequestBody(
                 cmd = request.cmd,
                 seq = request.seq,
                 src = request.payload.toHexString(),
                 uin = effectiveUin.toString(),
-                machineId = request.guid.toHexString(),
-                qimei = qimei,
+                machineId = machineId,
+                qimei = resolveQimei(machineId),
             ),
         )
         val value = resp.value!!
@@ -174,6 +184,7 @@ public class DeepSukiSignProvider(
             }
             val job = currentScope.launch {
                 val machineId = t.guid.toHexString()
+                val effectiveQimei = resolveQimei(machineId)
                 var pollFailed = false
                 while (isActive) {
                     delay(channelPollIntervalSeconds.seconds)
@@ -181,13 +192,20 @@ public class DeepSukiSignProvider(
                     val supported = stateMutex.withLock { channelSupported && generation == gen }
                     if (!supported) break
                     try {
-                        val batch = api.poll(machineId = machineId, waitMs = 0)
+                        val effectiveUin = (t.uin.takeIf { it != 0L } ?: fallbackUin).toString()
+                        // 调 /channel/session 替代 /channel/poll：既拉取队列，又能在 qsign_worker 空闲被回收或重启后自动重建会话
+                        val batch = api.updateSession(
+                            uin = effectiveUin,
+                            machineId = machineId,
+                            qimei = effectiveQimei,
+                            waitMs = 0,
+                        )
                         if (pollFailed) {
                             logger?.i { "安全通道轮询已恢复" }
                             pollFailed = false
                         }
                         if (!batch.supported) {
-                            disableChannel("签名服务不支持 /channel/poll")
+                            disableChannel("签名服务不支持 /channel/session")
                             break
                         }
                         if (batch.requests.isNotEmpty()) {
@@ -247,7 +265,7 @@ public class DeepSukiSignProvider(
             val batch = api.updateSession(
                 uin = uin,
                 machineId = machineId,
-                qimei = qimei,
+                qimei = resolveQimei(machineId),
                 waitMs = 100,
             )
             if (!batch.supported) {
@@ -268,17 +286,14 @@ public class DeepSukiSignProvider(
     private suspend fun relayRequests(gen: Long, requests: List<QSignChannelRequest>) {
         val t = transport ?: return
         val currentScope = scope ?: return
-        val authenticated = t.isAuthenticated
-        val waitForTickets = !authenticated && requests.any {
-            it.id > 0L && it.cmd in securityKeyEstablishmentCommands
-        }
+        val hasTickets = t.isAuthenticated
 
         val toDispatch = mutableListOf<QSignChannelRequest>()
         stateMutex.withLock {
             if (!channelSupported || generation != gen) return
             for (req in requests) {
                 if (req.id <= 0L || req.cmd.isEmpty()) continue
-                if (waitForTickets) {
+                if (!hasTickets && req.cmd in a2BoundChannelCommands) {
                     if (deferredAuthenticatedRequests.none { it.id == req.id }) {
                         if (deferredAuthenticatedRequests.size < 32) {
                             deferredAuthenticatedRequests.add(req)
@@ -303,7 +318,7 @@ public class DeepSukiSignProvider(
         for (req in toDispatch) {
             currentScope.launch {
                 try {
-                    dispatchSingleRequest(gen, t, machineId, req, authenticated)
+                    dispatchSingleRequest(gen, t, machineId, req, hasTickets)
                 } finally {
                     stateMutex.withLock {
                         if (generation == gen) {
@@ -321,17 +336,21 @@ public class DeepSukiSignProvider(
         t: SecurityChannelTransport,
         machineId: String,
         req: QSignChannelRequest,
-        authenticated: Boolean,
+        hasTickets: Boolean,
     ) {
         var ok = false
         var label = req.cmd
         var responseHex = ""
 
+        // 核心无侵入修复：直接在这里控制传给上游 sendChannelPacket 的 authenticated 布尔值！
+        // SsoEstablishShareKey / SsoSecureAccess / SsoReport 传 false 强制走 Protocol 13 (Simple + WithEmptyKey)
+        val useD2Auth = hasTickets && (req.cmd in a2BoundChannelCommands || !req.cmd.startsWith("trpc.o3."))
+
         try {
             val ssoResp = t.sendChannelPacket(
                 cmd = req.cmd,
                 payload = req.data.hexToByteArray(),
-                authenticated = authenticated,
+                authenticated = useD2Auth,
             )
             if (ssoResp.retCode == 0) {
                 ok = true
