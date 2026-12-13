@@ -1,5 +1,3 @@
-FROM mwader/static-ffmpeg:7.1 AS ffmpeg
-
 FROM debian:bookworm-slim
 
 ENV TZ=Asia/Shanghai \
@@ -10,9 +8,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
-
-COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
-COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
 
 WORKDIR /data
 COPY yogurt /app/yogurt
