@@ -39,7 +39,9 @@ jobs:
           ./gradlew :yogurt:linkReleaseExecutableLinuxX64 --no-daemon
           mkdir -p docker-stage
           cp yogurt/build/bin/linuxX64/releaseExecutable/yogurt.kexe docker-stage/yogurt
+          strip --strip-unneeded docker-stage/yogurt
           chmod 755 docker-stage/yogurt
+          ls -lh docker-stage/yogurt
 
       - name: Upload linuxX64 binary
         uses: actions/upload-artifact@v4
