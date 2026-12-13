@@ -2,11 +2,12 @@ name: Sync Upstream (LagrangeDev/acidify)
 
 on:
   schedule:
-    - cron: '0 4 * * *'   # 每天北京时间 12:00 自动检查一次
-  workflow_dispatch:       # 也支持随时手动点 Run workflow
+    - cron: '0 4 * * *'   # 每天北京时间 12:00 自动检查上游更新
+  workflow_dispatch:       # 支持随时在 Actions 页面手动点 Run workflow
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   sync:
@@ -27,12 +28,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git remote add upstream https://github.com/LagrangeDev/acidify.git
+          git remote add upstream https://github.com/LagrangeDev/acidify.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/LagrangeDev/acidify.git
           git fetch upstream main
 
           OLD_HEAD=$(git rev-parse HEAD)
 
-          # 1. 同步你的 main 分支（保持和上游完全一致）
+          # 1. 保持 main 分支与上游完全同步
           git branch -f main upstream/main
           git push origin main
 
@@ -43,7 +45,7 @@ jobs:
             exit 0
           fi
 
-          # 3. 尝试无冲突 rebase；若冲突则安全回滚并报错提醒
+          # 3. 无冲突自动 rebase；若冲突则安全回滚并报错提醒
           if ! git rebase upstream/main; then
             echo "::error::同步上游发生冲突，已自动中止 rebase，请本地手动处理。"
             git rebase --abort
@@ -80,10 +82,39 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Build yogurt-jvm shadowJar
-        run: ./gradlew :yogurt-jvm:shadowJar --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew :yogurt-jvm:shadowJar --no-daemon
+          mkdir -p docker-stage
+          cp yogurt-jvm/build/libs/*-all.jar docker-stage/yogurt.jar
 
       - name: Upload Fat-JAR
         uses: actions/upload-artifact@v4
         with:
           name: yogurt-deepsuki-jvm
-          path: yogurt-jvm/build/libs/*-all.jar
+          path: docker-stage/yogurt.jar
+
+      - name: Set lowercase image name
+        id: meta
+        run: |
+          IMAGE=$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-stage
+          file: Dockerfile.yogurt-deepsuki
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.sha }}
