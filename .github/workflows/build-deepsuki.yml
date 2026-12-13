@@ -4,7 +4,6 @@ on:
   push:
     branches: [ deepsuki, main ]
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
@@ -14,10 +13,16 @@ jobs:
   build-and-push:
     runs-on: ubuntu-latest
     env:
-      GITHUB_ACTIONS_BUILD_TARGET: jvm
+      GITHUB_ACTIONS_BUILD_TARGET: linuxX64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Cache konan
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: ${{ runner.os }}-konan-linuxX64-${{ hashFiles('**/gradle/libs.versions.toml') }}
 
       - name: Setup Java 25
         uses: actions/setup-java@v4
@@ -28,18 +33,19 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build yogurt-jvm shadowJar
+      - name: Build Yogurt linuxX64 native executable
         run: |
           chmod +x gradlew
-          ./gradlew :yogurt-jvm:shadowJar --no-daemon
+          ./gradlew :yogurt:linkReleaseExecutableLinuxX64 --no-daemon
           mkdir -p docker-stage
-          cp yogurt-jvm/build/libs/*-all.jar docker-stage/yogurt.jar
+          cp yogurt/build/bin/linuxX64/releaseExecutable/yogurt.kexe docker-stage/yogurt
+          chmod 755 docker-stage/yogurt
 
-      - name: Upload Fat-JAR
+      - name: Upload linuxX64 binary
         uses: actions/upload-artifact@v4
         with:
-          name: yogurt-deepsuki-jvm
-          path: docker-stage/yogurt.jar
+          name: yogurt-deepsuki-linux-x64
+          path: docker-stage/yogurt
 
       - name: Set lowercase image name
         id: meta
