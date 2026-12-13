@@ -1,16 +1,25 @@
-FROM eclipse-temurin:25-jre-noble
+FROM mwader/static-ffmpeg:7.1 AS ffmpeg
 
-ENV TZ=Asia/Shanghai
+FROM debian:bookworm-slim
+
+ENV TZ=Asia/Shanghai \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates ffmpeg tzdata \
+        ca-certificates libcurl4 libstdc++6 zlib1g tzdata \
     && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
+COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
+
 WORKDIR /data
-COPY yogurt.jar /app/yogurt.jar
+COPY yogurt /app/yogurt
+RUN chmod 755 /app/yogurt \
+    && ldd /app/yogurt \
+    && ! ldd /app/yogurt | grep -q "not found"
 
 EXPOSE 3000
 
-ENTRYPOINT ["java", "-Xms128m", "-Xmx512m", "-Dfile.encoding=UTF-8", "-jar", "/app/yogurt.jar"]
+ENTRYPOINT ["/app/yogurt"]
