@@ -1,0 +1,89 @@
+name: Sync Upstream (LagrangeDev/acidify)
+
+on:
+  schedule:
+    - cron: '0 4 * * *'   # 每天北京时间 12:00 自动检查一次
+  workflow_dispatch:       # 也支持随时手动点 Run workflow
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      updated: ${{ steps.rebase.outputs.updated }}
+    steps:
+      - name: Checkout deepsuki
+        uses: actions/checkout@v4
+        with:
+          ref: deepsuki
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Sync main and rebase deepsuki onto upstream/main
+        id: rebase
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/LagrangeDev/acidify.git
+          git fetch upstream main
+
+          OLD_HEAD=$(git rev-parse HEAD)
+
+          # 1. 同步你的 main 分支（保持和上游完全一致）
+          git branch -f main upstream/main
+          git push origin main
+
+          # 2. 如果上游没有新提交，直接结束
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 3. 尝试无冲突 rebase；若冲突则安全回滚并报错提醒
+          if ! git rebase upstream/main; then
+            echo "::error::同步上游发生冲突，已自动中止 rebase，请本地手动处理。"
+            git rebase --abort
+            exit 1
+          fi
+
+          NEW_HEAD=$(git rev-parse HEAD)
+          if [ "$OLD_HEAD" != "$NEW_HEAD" ]; then
+            git push --force-with-lease origin deepsuki
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-after-sync:
+    needs: sync
+    if: needs.sync.outputs.updated == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_ACTIONS_BUILD_TARGET: jvm
+    steps:
+      - name: Checkout updated deepsuki
+        uses: actions/checkout@v4
+        with:
+          ref: deepsuki
+
+      - name: Setup Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build yogurt-jvm shadowJar
+        run: ./gradlew :yogurt-jvm:shadowJar --no-daemon
+
+      - name: Upload Fat-JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: yogurt-deepsuki-jvm
+          path: yogurt-jvm/build/libs/*-all.jar
