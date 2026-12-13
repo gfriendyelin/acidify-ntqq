@@ -24,7 +24,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Build yogurt-jvm shadowJar
-        run: ./gradlew :yogurt-jvm:shadowJar --no-daemon
+        run: chmod +x gradlew && ./gradlew :yogurt-jvm:shadowJar --no-daemon
 
       - name: Upload Fat-JAR
         uses: actions/upload-artifact@v4
