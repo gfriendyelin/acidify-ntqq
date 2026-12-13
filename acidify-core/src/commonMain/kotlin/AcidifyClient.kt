@@ -9,6 +9,7 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import org.ntqqrev.acidify.api.*
 import org.ntqqrev.acidify.event.ProtocolEvent
@@ -366,8 +367,17 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
             "Kicked by server"
         }
         logger.w { "Received KickNT: $reason" }
+        if (reason.contains("失效") || reason.contains("过期") || reason.contains("重新登录")) {
+            (session as? PcSessionStore)?.apply {
+                a2 = ByteArray(0)
+                d2 = ByteArray(0)
+                d2Key = ByteArray(16)
+            }
+        }
         driver.securityChannel?.onOffline(kicked = true)
-        transport.disconnect(reason)
+        scope.launch {
+            transport.disconnect(reason)
+        }
     }
 
     private fun createSecurityChannelTransport(): SecurityChannelTransport =
