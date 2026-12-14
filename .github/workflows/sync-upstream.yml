@@ -15,14 +15,14 @@ jobs:
     outputs:
       updated: ${{ steps.rebase.outputs.updated }}
     steps:
-      - name: Checkout deepsuki
+      - name: Checkout main
         uses: actions/checkout@v4
         with:
-          ref: deepsuki
+          ref: main
           fetch-depth: 0
           token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - name: Sync main and rebase deepsuki onto upstream/main
+      - name: Rebase main onto upstream/main
         id: rebase
         run: |
           git config user.name "github-actions[bot]"
@@ -33,9 +33,6 @@ jobs:
           git fetch upstream main
 
           OLD_HEAD=$(git rev-parse HEAD)
-
-          git branch -f main upstream/main
-          git push origin main
 
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "Already up to date with upstream/main"
@@ -51,7 +48,7 @@ jobs:
 
           NEW_HEAD=$(git rev-parse HEAD)
           if [ "$OLD_HEAD" != "$NEW_HEAD" ]; then
-            git push --force-with-lease origin deepsuki
+            git push --force-with-lease origin main
             echo "updated=true" >> "$GITHUB_OUTPUT"
           else
             echo "updated=false" >> "$GITHUB_OUTPUT"
@@ -64,10 +61,10 @@ jobs:
     env:
       GITHUB_ACTIONS_BUILD_TARGET: linuxX64
     steps:
-      - name: Checkout updated deepsuki
+      - name: Checkout updated main
         uses: actions/checkout@v4
         with:
-          ref: deepsuki
+          ref: main
 
       - name: Cache konan
         uses: actions/cache@v4

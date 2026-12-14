@@ -5,6 +5,7 @@ import kotlinx.serialization.protobuf.ProtoNumber
 
 @Serializable
 internal class SsoReservedFields(
+    @ProtoNumber(12) val qimei: String? = null,
     @ProtoNumber(15) val trace: String = "",
     @ProtoNumber(16) val uid: String? = null,
     @ProtoNumber(21) val msgType: Int? = null,

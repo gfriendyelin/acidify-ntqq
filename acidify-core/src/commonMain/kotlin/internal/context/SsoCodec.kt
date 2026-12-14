@@ -89,6 +89,7 @@ internal object SsoCodec {
         msgType: Int,
         secureInfo: SsoSecureInfo?,
     ): ByteArray = SsoReservedFields(
+        qimei = guid.takeIf { it.isNotEmpty() }?.toHexString(),
         trace = generateTrace(),
         uid = uid,
         msgType = msgType,
