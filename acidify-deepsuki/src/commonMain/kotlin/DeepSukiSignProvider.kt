@@ -17,6 +17,7 @@ import org.ntqqrev.acidify.logging.Logger
 import org.ntqqrev.acidify.spi.*
 import kotlin.time.Duration.Companion.seconds
 
+private const val CMD_TRANS_EMP = "wtlogin.trans_emp"
 private const val CMD_ESTABLISH_SHARE_KEY = "trpc.o3.ecdh_access.EcdhAccess.SsoEstablishShareKey"
 private const val CMD_SSO_REPORT = "trpc.o3.report.Report.SsoReport"
 private const val CMD_SSO_HEARTBEAT = "trpc.qq_new_tech.status_svc.StatusService.SsoHeartBeat"
@@ -120,15 +121,22 @@ public class DeepSukiSignProvider(
             return null
         }
 
+        // 若前序 SsoKeyExchange 触发了安全通道密钥建立，等待完成后再签 EasyLogin，避免 token=0 抢跑导致 140022015
         if (request.cmd in easyLoginCommands && inFlightCount.value > 0) {
             withTimeoutOrNull(5_000L) {
                 inFlightCount.first { it == 0 }
             }
         }
 
-        val effectiveUin = request.uin.takeIf { it != 0L }
-            ?: transport?.uin?.takeIf { it != 0L }
-            ?: fallbackUin
+        // 扫码获取/轮询二维码阶段 (wtlogin.trans_emp) 保持与 beforeQrLogin 一致的 uin=0，避免提前使用 fallbackUin 导致 worker 重启串号
+        val effectiveUin = if (request.cmd == CMD_TRANS_EMP) {
+            0L
+        } else {
+            request.uin.takeIf { it != 0L }
+                ?: transport?.uin?.takeIf { it != 0L }
+                ?: fallbackUin
+        }
+
         val resp = api.sign(
             QSignRequestBody(
                 cmd = request.cmd,
