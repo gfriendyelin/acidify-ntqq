@@ -78,9 +78,14 @@ suspend fun resolveUri(uri: String): MediaSource = withContext(Dispatchers.IO) {
 
 /** file:// 白名单：只允许读取 media 目录内的文件，防止任意文件读取（如会话凭据）外带。 */
 private fun isWithinMediaDirectory(filePath: Path): Boolean = withFs {
-    val rootRaw = Paths.media.absolute.toString()
+    val rootPath = Paths.media.absolute
+    val fileAbs = filePath.absolute
+    // 先解析符号链接再比较，防止 media 内的符号链接指向目录外绕过白名单；
+    // 解析失败（如路径不存在）退回词法路径，后续 exists 检查会兜底拒绝。
+    val rootRaw = (realPathOrNull(rootPath) ?: rootPath).toString()
+    val fileRaw = (realPathOrNull(fileAbs) ?: fileAbs).toString()
     val rootSegments = canonicalPathSegments(rootRaw)
-    val fileSegments = canonicalPathSegments(filePath.absolute.toString())
+    val fileSegments = canonicalPathSegments(fileRaw)
     if (fileSegments.size <= rootSegments.size) return@withFs false
     // Windows 盘符路径大小写不敏感
     val ignoreCase = rootRaw.length >= 2 && rootRaw[0].isLetter() && rootRaw[1] == ':'
@@ -104,6 +109,9 @@ private fun canonicalPathSegments(path: String): List<String> {
 
 /** 平台原子创建临时文件（不存在才创建，避免 TOCTOU 抢占/符号链接劫持）。 */
 expect fun createTempFile(kind: String, ext: String = "tmp"): Path
+
+/** 平台真实路径解析（解析符号链接）；失败（如路径不存在）返回 null。 */
+expect fun realPathOrNull(path: Path): Path?
 
 abstract class LazyMediaSource : MediaSource() {
     private val lazyData: ByteArray by lazy {

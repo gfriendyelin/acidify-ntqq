@@ -22,6 +22,15 @@ actual fun createTempFile(kind: String, ext: String): Path {
     }
 }
 
+actual fun realPathOrNull(path: Path): Path? {
+    val resolved = realpath(path.toString(), null) ?: return null
+    try {
+        return Path(resolved.toKString())
+    } finally {
+        free(resolved)
+    }
+}
+
 private fun secureRandomHex(byteCount: Int): String {
     val fd = open("/dev/urandom", O_RDONLY)
     if (fd < 0) throw IOException("Failed to open /dev/urandom")
