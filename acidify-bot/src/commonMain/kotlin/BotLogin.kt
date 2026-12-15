@@ -21,6 +21,7 @@ public suspend fun PcBot.login(
     expectedUin: Long? = null,
     onQrCode: suspend (QrCodeSession) -> Unit = {},
     onQrCodeState: suspend (status: QrCodeStatus, scannedUin: Long?) -> Unit = { _, _ -> },
+    autoRenew: Boolean = true,
 ) {
     require(queryIntervalMillis >= 1_000L) { "queryIntervalMillis must be >= 1000" }
     val session = client.session as PcSessionStore
@@ -46,7 +47,7 @@ public suspend fun PcBot.login(
         }
     }
 
-    if (session.encryptedA1.isNotEmpty()) {
+    if (autoRenew && session.encryptedA1.isNotEmpty()) {
         when (val renewal = client.auth.renewTickets()) {
             is TicketRenewalResult.Success -> {
                 client.auth.online(userTriggered = false)

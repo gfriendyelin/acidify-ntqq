@@ -41,7 +41,7 @@ fun Application.initializeBot(): Bot<*> {
         logHandler = YogurtApp.logHandler,
     )
     val botConfig = BotConfig(
-        reconnect = ReconnectPolicy(enabled = true),
+        reconnect = ReconnectPolicy(enabled = protocol.autoRenewSession),
         preloadContactsOnOnline = config.milky.preloadContacts,
     )
 
@@ -107,6 +107,7 @@ suspend fun Application.runBotLogin() {
                         val suffix = scannedUin?.let { " (uin=$it)" }.orEmpty()
                         logger.d { "二维码状态: $status$suffix" }
                     },
+                    autoRenew = config.protocol.autoRenewSession,
                 )
             } catch (e: UnexpectedUinException) {
                 t.println(
