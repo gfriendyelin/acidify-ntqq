@@ -53,9 +53,11 @@ internal class PacketTransport(
     private val activeSession = atomic<ActiveSession?>(null)
 
     // Send-time d2Key snapshots so responses encrypted with a pre-rotation key
-    // can still be decoded after the session key is hot-swapped.
-    private val lastSendKey = atomic<ByteArray?>(null)
-    private val previousSendKey = atomic<ByteArray?>(null)
+    // can still be decoded after the session key is hot-swapped. Both keys live
+    // in one immutable snapshot so concurrent senders rotate them atomically.
+    private val sendKeys = atomic(SendKeySnapshot(last = null, previous = null))
+
+    private class SendKeySnapshot(val last: ByteArray?, val previous: ByteArray?)
 
     val isConnected: Boolean
         get() = activeSession.value?.isDisconnected == false
@@ -165,11 +167,16 @@ internal class PacketTransport(
         val session = activeSession.value ?: throw IOException("Transport is not connected")
         val parameters = packetParameters(authenticating)
         val sendKey = parameters.d2Key
-        val lastKey = lastSendKey.value
-        if (lastKey != null && !lastKey.contentEquals(sendKey)) {
-            previousSendKey.value = lastKey
+        while (true) {
+            val current = sendKeys.value
+            val lastKey = current.last
+            val rotated = lastKey != null && !lastKey.contentEquals(sendKey)
+            val updated = SendKeySnapshot(
+                last = sendKey,
+                previous = if (rotated) lastKey else current.previous,
+            )
+            if (sendKeys.compareAndSet(current, updated)) break
         }
-        lastSendKey.value = sendKey
         val packet = SsoCodec.encode(
             parameters = parameters,
             request = PacketRequest(
@@ -265,7 +272,8 @@ internal class PacketTransport(
         } catch (e: Exception) {
             // A d2Key rotation may leave in-flight responses encrypted with an
             // older key; retry recent send-time keys before failing the loop.
-            for (key in listOfNotNull(lastSendKey.value, previousSendKey.value)) {
+            val snapshot = sendKeys.value
+            for (key in listOfNotNull(snapshot.last, snapshot.previous)) {
                 if (key.contentEquals(liveKey)) continue
                 try {
                     return SsoCodec.decode(frame, key)
