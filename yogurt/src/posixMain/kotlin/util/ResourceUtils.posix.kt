@@ -11,7 +11,7 @@ import platform.posix.*
 actual fun createTempFile(kind: String, ext: String): Path {
     while (true) {
         val candidate = Path(SystemTemporaryDirectory, "yogurt-$kind-${secureRandomHex(8)}.$ext")
-        val fd = open(candidate.toString(), O_CREAT or O_EXCL or O_WRONLY, (S_IRUSR or S_IWUSR).convert())
+        val fd = open(candidate.toString(), O_CREAT or O_EXCL or O_WRONLY, (S_IRUSR or S_IWUSR).convert<mode_t>())
         if (fd >= 0) {
             close(fd)
             return candidate
