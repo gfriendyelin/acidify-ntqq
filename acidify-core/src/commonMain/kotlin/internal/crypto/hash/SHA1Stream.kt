@@ -5,6 +5,7 @@ internal class SHA1Stream {
     private val count = IntArray(2)
     private val buffer = ByteArray(Sha1BlockSize)
     private val w = IntArray(80)
+    private var finalized = false
 
     companion object {
         const val Sha1BlockSize = 64
@@ -34,6 +35,7 @@ internal class SHA1Stream {
         state[4] = 0xC3D2E1F0.toInt()
         count[0] = 0
         count[1] = 0
+        finalized = false
     }
 
     private fun transform(block: ByteArray, offset: Int) {
@@ -87,6 +89,7 @@ internal class SHA1Stream {
     }
 
     fun update(data: ByteArray, startIndex: Int, len: Int) {
+        check(!finalized) { "SHA1Stream already finalized" }
         require(startIndex >= 0 && len >= 0 && startIndex + len <= data.size) {
             "Invalid range startIndex=$startIndex, len=$len, size=${data.size}"
         }
@@ -145,6 +148,7 @@ internal class SHA1Stream {
     }
 
     fun final(digest: ByteArray) {
+        check(!finalized) { "SHA1Stream already finalized" }
         if (digest.size != Sha1DigestSize) {
             throw IllegalArgumentException("Digest array must be of size $Sha1DigestSize")
         }
@@ -168,5 +172,6 @@ internal class SHA1Stream {
             val shift = (3 - (i and 3)) * 8
             digest[i] = ((state[byteIndex] ushr shift) and 0xFF).toByte()
         }
+        finalized = true
     }
 }
