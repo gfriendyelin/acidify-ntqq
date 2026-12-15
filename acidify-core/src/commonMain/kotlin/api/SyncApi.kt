@@ -137,7 +137,9 @@ public class SyncApi internal constructor(
             // Merge C2C sessions and messages
             val friendSessionMap = linkedMapOf<String, MutableFriendSession>()
             acc.c2cUinPairs.forEach { pair ->
-                val key = pair.peerUid.ifEmpty { pair.peerUin.toString() }
+                // Prefer uin as the merge key: fragments of the same friend may
+                // carry uid in one fragment and only uin in another.
+                val key = if (pair.peerUin > 0L) "uin:${pair.peerUin}" else "uid:${pair.peerUid}"
                 val parsed = pair.messages.mapNotNull { MessageParser.parseIncoming(client, it) }
                 val existing = friendSessionMap[key]
                 if (existing == null) {
@@ -164,6 +166,22 @@ public class SyncApi internal constructor(
                     existing.messages += parsed
                 }
             }
+            // Fold uid-only fragments into the uin-keyed session of the same friend
+            friendSessionMap.entries
+                .filter { it.value.peerUin == 0L && it.value.peerUid.isNotEmpty() }
+                .toList()
+                .forEach { (key, orphan) ->
+                    val target = friendSessionMap.values.firstOrNull {
+                        it !== orphan && it.peerUin > 0L && it.peerUid == orphan.peerUid
+                    } ?: return@forEach
+                    target.lastMsgSeq = maxOf(target.lastMsgSeq, orphan.lastMsgSeq)
+                    target.lastMsgTime = maxOf(target.lastMsgTime, orphan.lastMsgTime)
+                    target.lastReadSeq = maxOf(target.lastReadSeq, orphan.lastReadSeq)
+                    target.lastReadTime = maxOf(target.lastReadTime, orphan.lastReadTime)
+                    target.isComplete = target.isComplete && orphan.isComplete
+                    target.messages += orphan.messages
+                    friendSessionMap.remove(key)
+                }
             val friendSessions = friendSessionMap.values.map { session ->
                 val deduped = session.messages
                     .distinctBy { it.sequence }
@@ -217,15 +235,21 @@ public class SyncApi internal constructor(
                 )
             }
 
+            // Advance timestamp cursors conservatively: only from messages actually
+            // received, stepping back one second when the server indicates more data
+            // may remain so same-timestamp messages are re-fetched instead of skipped.
+            val c2cTruncated = friendSessions.any { !it.isComplete } ||
+                (acc.c2cMsgCookie != null && acc.c2cMsgCookie.isNotEmpty())
+            val fetchedC2cTime = friendSessions.flatMap { it.messages }.maxOfOrNull { it.timestamp } ?: 0L
             val nextC2cLastMsgTime = maxOf(
                 cursor.c2cLastMsgTime,
-                friendSessions.maxOfOrNull { it.lastMsgTime } ?: 0L,
-                friendSessions.flatMap { it.messages }.maxOfOrNull { it.timestamp } ?: 0L,
+                if (c2cTruncated) fetchedC2cTime - 1 else fetchedC2cTime,
             )
+            val groupTruncated = groupNodes.any { !it.noFurtherMsgs }
+            val fetchedGroupTime = groupMessages.flatMap { it.messages }.maxOfOrNull { it.timestamp } ?: 0L
             val nextGroupLastMsgTime = maxOf(
                 cursor.groupLastMsgTime,
-                groupNodes.maxOfOrNull { it.lastMsgTime } ?: 0L,
-                groupMessages.flatMap { it.messages }.maxOfOrNull { it.timestamp } ?: 0L,
+                if (groupTruncated) fetchedGroupTime - 1 else fetchedGroupTime,
             )
             val nextCursor = SyncCursor(
                 c2cCookie = acc.c2cMsgCookie?.toHexString() ?: cursor.c2cCookie,
@@ -404,15 +428,19 @@ public class SyncApi internal constructor(
         client.config.identityResolver.resolveUid(friendUin)?.let { return it }
 
         var nextUin: Long? = null
+        var pageCount = 0
         do {
             val resp = client.callService(FetchFriends, FetchFriends.Req(nextUin))
+            val prevUin = nextUin
             nextUin = resp.nextUin
             client.config.identityResolver.recordAll(resp.friendDataList.map { it.uin to it.uid })
             val matched = resp.friendDataList.firstOrNull { it.uin == friendUin }?.uid
             if (!matched.isNullOrEmpty()) {
                 return matched
             }
-        } while (nextUin != null)
+            if (nextUin == prevUin) break
+            pageCount++
+        } while (nextUin != null && pageCount < FetchFriends.MAX_PAGES)
 
         return client.config.identityResolver.resolveUid(friendUin)
             ?: throw NoSuchElementException("Unable to resolve uid for friend uin $friendUin")

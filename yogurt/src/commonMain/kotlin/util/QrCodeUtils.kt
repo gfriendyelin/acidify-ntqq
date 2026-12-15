@@ -48,3 +48,9 @@ fun displayQrCode(qr: QrCodeSession) {
         t.println("二维码文件已保存至 ${Paths.qrCode.absolute}")
     }
 }
+
+fun cleanupQrCodeFile() {
+    withFs {
+        delete(Paths.qrCode, mustExist = false)
+    }
+}

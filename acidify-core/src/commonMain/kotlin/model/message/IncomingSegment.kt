@@ -43,7 +43,7 @@ public sealed interface IncomingSegment {
         public val summary: String = "",
         public val isLarge: Boolean = false,
     ) : IncomingSegment {
-        override fun toString(): String = summary
+        override fun toString(): String = summary.ifEmpty { "[表情]" }
     }
 
     /**

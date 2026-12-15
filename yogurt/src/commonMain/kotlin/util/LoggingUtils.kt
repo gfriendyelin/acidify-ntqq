@@ -243,6 +243,26 @@ fun Application.configureEventLogging() = launch {
                 logger.d { "[${bot.friendDisplay(event.friendUin)}] ${state}了消息免打扰" }
             }
 
+            is BotEvent.FriendSpecialCareChange -> {
+                val parts = buildList {
+                    event.isSpecialCare?.let { add("特别关心=${if (it) "开启" else "关闭"}") }
+                    event.isSpecialCareZone?.let { add("空间特别关心=${if (it) "开启" else "关闭"}") }
+                    event.specialCareRingId?.let { add("提示音=${it.ifEmpty { "默认" }}") }
+                }
+                logger.d { "[${bot.friendDisplay(event.friendUin)}] 特别关心状态变更: ${parts.joinToString(", ")}" }
+            }
+
+            is BotEvent.FriendCategoriesChange -> {
+                val summary = event.categories?.joinToString(", ") { "${it.name}(#${it.id}, sort=${it.sortId})" }
+                logger.d {
+                    if (summary != null) {
+                        "好友分组变更: [$summary]"
+                    } else {
+                        "好友分组变更"
+                    }
+                }
+            }
+
             is BotEvent.PinChange -> {
                 val state = if (event.isPinned) "置顶" else "取消置顶"
                 val peerStr = when (val peer = event.peer) {

@@ -26,6 +26,10 @@ kotlin {
                 withJvm()
                 withNative()
             }
+            group("posix") {
+                withLinux()
+                withMacos()
+            }
         }
     }
 

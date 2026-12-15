@@ -371,6 +371,7 @@ public val macAndWinCommandWhitelist: Set<String> = setOf(
     "OidbSvcTrpcTcp.0xaf6_0",
     "OidbSvcTrpcTcp.0xcd5",
     "OidbSvcTrpcTcp.0xcd5_0",
+    "OidbSvcTrpcTcp.0xdc2_34",
     "OidbSvcTrpcTcp.0xdc2_58",
     "OidbSvcTrpcTcp.0xdc2_59",
     "OidbSvcTrpcTcp.0xe37_1200",

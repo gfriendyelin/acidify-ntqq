@@ -172,5 +172,7 @@ public sealed interface OutgoingSegment {
      */
     public data class LightApp(
         public val jsonPayload: String,
-    ) : OutgoingSegment
+    ) : OutgoingSegment {
+        override fun toString(): String = "[JSON卡片]"
+    }
 }

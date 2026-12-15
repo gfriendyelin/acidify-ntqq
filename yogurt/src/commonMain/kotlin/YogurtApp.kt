@@ -17,6 +17,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import org.ntqqrev.acidify.milky.MilkyContext
+import org.ntqqrev.acidify.milky.configureHttpAuth
 import org.ntqqrev.acidify.milky.configureMilky
 import org.ntqqrev.ktfs.withFs
 import org.ntqqrev.milky.milkyJsonModule
@@ -85,6 +86,8 @@ object YogurtApp {
                 delay(10_000.milliseconds)
             }
 
+            withFs { Paths.media.createDirectories() }
+
             initializeBot()
 
             install(ContentNegotiation) {
@@ -94,14 +97,16 @@ object YogurtApp {
                 contentConverter = KotlinxWebsocketSerializationConverter(milkyJsonModule)
             }
             install(SSE)
-            install(CORS) {
-                if (config.milky.http.corsOrigins.isEmpty()) {
-                    anyHost()
-                } else {
-                    config.milky.http.corsOrigins.forEach { allowHost(it) }
+            if (config.milky.http.corsOrigins.isNotEmpty()) {
+                install(CORS) {
+                    if ("*" in config.milky.http.corsOrigins) {
+                        anyHost()
+                    } else {
+                        config.milky.http.corsOrigins.forEach { allowHost(it) }
+                    }
+                    allowHeader(HttpHeaders.ContentType)
+                    allowHeader(HttpHeaders.Authorization)
                 }
-                allowHeader(HttpHeaders.ContentType)
-                allowHeader(HttpHeaders.Authorization)
             }
 
             val ctx = MilkyContext(
@@ -128,6 +133,7 @@ object YogurtApp {
 
                         if (config.debug.enableFaceDetailsApi) {
                             route("/debug") {
+                                configureHttpAuth()
                                 configureDebugFaceDetailsApi()
                             }
                         }

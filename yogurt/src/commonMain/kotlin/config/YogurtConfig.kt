@@ -42,9 +42,8 @@ data class YogurtConfig(
                 "不支持的配置版本: ${version ?: "未指定"}（当前仅支持 configVersion = $CURRENT_VERSION）"
             }
 
-            val config = json.decodeFromJsonElement<YogurtConfig>(element)
-            Paths.config.writeText(json.encodeToString(config))
-            config
+            // 解码后不回写文件：重新编码会丢掉用户写的注释（allowComments）。
+            json.decodeFromJsonElement<YogurtConfig>(element)
         }
     }
 }

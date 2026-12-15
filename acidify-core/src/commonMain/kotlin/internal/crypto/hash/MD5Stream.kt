@@ -5,6 +5,7 @@ internal class MD5Stream {
     private val count = IntArray(2)
     private val buffer = ByteArray(Md5BlockSize)
     private val m = IntArray(16)
+    private var finalized = false
 
     companion object {
         const val Md5BlockSize = 64
@@ -58,6 +59,7 @@ internal class MD5Stream {
         state[3] = 0x10325476
         count[0] = 0
         count[1] = 0
+        finalized = false
     }
 
     fun update(data: ByteArray, len: Int = data.size) {
@@ -65,6 +67,7 @@ internal class MD5Stream {
     }
 
     fun update(data: ByteArray, startIndex: Int, len: Int) {
+        check(!finalized) { "MD5Stream already finalized" }
         require(startIndex >= 0 && len >= 0 && startIndex + len <= data.size) {
             "Invalid range startIndex=$startIndex, len=$len, size=${data.size}"
         }
@@ -101,6 +104,7 @@ internal class MD5Stream {
     }
 
     fun final(digest: ByteArray) {
+        check(!finalized) { "MD5Stream already finalized" }
         if (digest.size != Md5DigestSize) {
             throw IllegalArgumentException("Digest array must be of size $Md5DigestSize")
         }
@@ -124,6 +128,7 @@ internal class MD5Stream {
             digest[i * 4 + 2] = ((word ushr 16) and 0xFF).toByte()
             digest[i * 4 + 3] = ((word ushr 24) and 0xFF).toByte()
         }
+        finalized = true
     }
 
     private fun transform(block: ByteArray, offset: Int) {

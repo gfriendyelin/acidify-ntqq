@@ -1,7 +1,7 @@
 package org.ntqqrev.acidify.internal.crypto.aes
 
 import kotlin.jvm.JvmStatic
-import kotlin.random.Random
+import org.ntqqrev.acidify.internal.crypto.secureRandomBytes
 
 /**
  * AES algorithm interface combining all modes.
@@ -152,7 +152,7 @@ internal class AES {
         // Generate random key
         @JvmStatic
         fun generateKey(size: KeySize): ByteArray {
-            return Random.nextBytes(size.bytes)
+            return secureRandomBytes(size.bytes)
         }
     }
 }
@@ -253,22 +253,38 @@ internal fun base64ToBytes(base64: String): ByteArray {
     for (i in base64.indices step 4) {
         val sextetA = if (base64[i].code < 128) decodeTable[base64[i].code] else 64
         val sextetB = if (base64[i + 1].code < 128) decodeTable[base64[i + 1].code] else 64
-        val sextetC = if (base64[i + 2].code < 128) decodeTable[base64[i + 2].code] else 64
-        val sextetD = if (base64[i + 3].code < 128) decodeTable[base64[i + 3].code] else 64
 
         if (sextetA == 64 || sextetB == 64) {
             throw IllegalArgumentException("Invalid base64 character")
         }
 
-        val triple = (sextetA shl 18) + (sextetB shl 12) +
-                (if (sextetC == 64) 0 else (sextetC shl 6)) +
-                (if (sextetD == 64) 0 else sextetD)
+        val padC = base64[i + 2] == '='
+        val padD = base64[i + 3] == '='
+        if (padC || padD) {
+            // 填充只允许出现在最后一组，且 "X===" / "=X" 形态非法
+            if (i + 4 != base64.length || (padC && !padD)) {
+                throw IllegalArgumentException("Invalid base64 padding")
+            }
+        }
+
+        val sextetC = if (padC) 0 else {
+            val v = if (base64[i + 2].code < 128) decodeTable[base64[i + 2].code] else 64
+            if (v == 64) throw IllegalArgumentException("Invalid base64 character")
+            v
+        }
+        val sextetD = if (padD) 0 else {
+            val v = if (base64[i + 3].code < 128) decodeTable[base64[i + 3].code] else 64
+            if (v == 64) throw IllegalArgumentException("Invalid base64 character")
+            v
+        }
+
+        val triple = (sextetA shl 18) + (sextetB shl 12) + (sextetC shl 6) + sextetD
 
         result.add(((triple shr 16) and 0xff).toByte())
-        if (base64[i + 2] != '=') {
+        if (!padC) {
             result.add(((triple shr 8) and 0xff).toByte())
         }
-        if (base64[i + 3] != '=') {
+        if (!padD) {
             result.add((triple and 0xff).toByte())
         }
     }

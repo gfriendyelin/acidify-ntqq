@@ -9,6 +9,7 @@ import kotlinx.coroutines.ensureActive
 import org.ntqqrev.acidify.milky.ImageInfo
 import org.ntqqrev.acidify.milky.MediaSourceScope
 import org.ntqqrev.acidify.milky.MilkyContext
+import org.ntqqrev.acidify.milky.api.MilkyApiException
 import org.ntqqrev.acidify.milky.tracked
 import org.ntqqrev.acidify.model.message.ImageFormat
 import org.ntqqrev.acidify.model.message.ImageSubType
@@ -26,9 +27,13 @@ import org.ntqqrev.acidify.model.message.IncomingSegment as BotIncomingSegment
 import org.ntqqrev.acidify.model.message.OutgoingSegment as BotOutgoingSegment
 
 internal suspend fun MilkyContext.transformIncomingMessage(msg: BotIncomingMessage): IncomingMessage? {
+    val logger = bot.client.createLogger("MessageTransform")
     return when (msg.scene) {
         MessageScene.FRIEND -> {
-            val friend = bot.getFriend(msg.peerUin) ?: return null
+            val friend = bot.getFriend(msg.peerUin) ?: run {
+                logger.w { "丢弃好友消息 seq=${msg.sequence} peer=${msg.peerUin}：好友不在缓存中" }
+                return null
+            }
             IncomingMessage.Friend(
                 peerId = msg.peerUin,
                 messageSeq = msg.sequence,
@@ -44,8 +49,14 @@ internal suspend fun MilkyContext.transformIncomingMessage(msg: BotIncomingMessa
         }
 
         MessageScene.GROUP -> {
-            val group = bot.getGroup(msg.peerUin) ?: return null
-            val member = group.getMember(msg.senderUin) ?: return null
+            val group = bot.getGroup(msg.peerUin) ?: run {
+                logger.w { "丢弃群消息 seq=${msg.sequence} peer=${msg.peerUin}：群不在缓存中" }
+                return null
+            }
+            val member = group.getMember(msg.senderUin) ?: run {
+                logger.w { "丢弃群消息 seq=${msg.sequence} peer=${msg.peerUin} sender=${msg.senderUin}：群成员不在缓存中" }
+                return null
+            }
             IncomingMessage.Group(
                 peerId = msg.peerUin,
                 messageSeq = msg.sequence,
@@ -61,7 +72,10 @@ internal suspend fun MilkyContext.transformIncomingMessage(msg: BotIncomingMessa
             )
         }
 
-        else -> null
+        else -> {
+            logger.w { "丢弃消息 seq=${msg.sequence} peer=${msg.peerUin}：不支持的场景 ${msg.scene}" }
+            null
+        }
     }
 }
 
@@ -234,7 +248,8 @@ internal suspend fun MilkyContext.transformOutgoingSegment(
         }
 
         is OutgoingSegment.Face -> BotOutgoingSegment.Face(
-            faceId = segment.data.faceId.toInt(),
+            faceId = segment.data.faceId.toIntOrNull()
+                ?: throw MilkyApiException(-400, "Invalid faceId: ${segment.data.faceId}"),
             isLarge = false,
         )
 
@@ -459,5 +474,5 @@ internal fun String.toMessageScene(): MessageScene = when (this) {
     "friend" -> MessageScene.FRIEND
     "group" -> MessageScene.GROUP
     "temp" -> MessageScene.TEMP
-    else -> throw IllegalArgumentException("Unknown message scene: $this")
+    else -> throw MilkyApiException(-400, "Unknown message scene: $this")
 }

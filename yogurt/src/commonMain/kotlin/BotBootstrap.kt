@@ -24,6 +24,7 @@ import org.ntqqrev.acidify.spi.AndroidUrlSignProvider
 import org.ntqqrev.acidify.spi.LagrangeUrlSignProvider
 import org.ntqqrev.yogurt.YogurtApp.config
 import org.ntqqrev.yogurt.YogurtApp.t
+import org.ntqqrev.yogurt.util.cleanupQrCodeFile
 import org.ntqqrev.yogurt.util.displayQrCode
 import org.ntqqrev.yogurt.util.loadAndroidSession
 import org.ntqqrev.yogurt.util.loadPcSession
@@ -114,6 +115,9 @@ suspend fun Application.runBotLogin() {
                     ),
                 )
                 throw e
+            } finally {
+                // 二维码是敏感登录凭据，登录结束（无论成败）立即清理落盘文件。
+                cleanupQrCodeFile()
             }
         }
 

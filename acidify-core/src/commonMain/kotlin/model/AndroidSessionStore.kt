@@ -2,6 +2,7 @@ package org.ntqqrev.acidify.model
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import org.ntqqrev.acidify.internal.crypto.secureRandomBytes
 import kotlin.random.Random
 
 /**
@@ -28,7 +29,7 @@ public class AndroidSessionStore(
         public var a1: ByteArray = ByteArray(0),
         public var a1Key: ByteArray = ByteArray(16),
         public var noPicSig: ByteArray = ByteArray(0),
-        public var tgtgtKey: ByteArray = Random.nextBytes(16),
+        public var tgtgtKey: ByteArray = secureRandomBytes(16),
         public var ksid: ByteArray = ByteArray(0),
         public var superKey: ByteArray = ByteArray(0),
         public var stKey: ByteArray = ByteArray(0),
@@ -45,7 +46,7 @@ public class AndroidSessionStore(
             d2 = ByteArray(0)
             d2Key = ByteArray(16)
             a1 = ByteArray(0)
-            tgtgtKey = Random.nextBytes(16)
+            tgtgtKey = secureRandomBytes(16)
             randomKey = ByteArray(16)
         }
     }

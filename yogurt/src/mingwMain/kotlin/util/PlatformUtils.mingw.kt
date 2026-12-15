@@ -99,7 +99,18 @@ actual fun executeCommand(vararg args: String): CommandResult =
                 stdoutHandleOpen = false
                 stderrHandleOpen = false
 
-                WaitForSingleObject(processInfo.hProcess, INFINITE)
+                val waitResult = WaitForSingleObject(processInfo.hProcess, COMMAND_TIMEOUT_MS)
+                if (waitResult == WAIT_TIMEOUT.toUInt()) {
+                    val _ = TerminateProcess(processInfo.hProcess, 1u)
+                    val _ = WaitForSingleObject(processInfo.hProcess, 5_000u)
+                    closeHandle(processInfo.hProcess)
+                    return@memScoped CommandResult(
+                        -1,
+                        withFs { stdout.readText() },
+                        "Command timed out after ${COMMAND_TIMEOUT_MS / 1000u}s and was terminated. " +
+                            withFs { stderr.readText() },
+                    )
+                }
 
                 val exitCode = alloc<DWORDVar>()
                 if (GetExitCodeProcess(processInfo.hProcess, exitCode.ptr) == 0) {
@@ -129,11 +140,17 @@ actual fun executeCommand(vararg args: String): CommandResult =
         }
     }
 
+// 子进程（ffmpeg/silk 编解码等）最长等待时间，避免挂死时永久阻塞调用方。
+private const val COMMAND_TIMEOUT_MS: UInt = 120_000u
+
 private fun buildWindowsCommandLine(args: Array<out String>): String =
     args.joinToString(" ") { quoteWindowsArgument(it) }
 
 private fun quoteWindowsArgument(argument: String): String {
-    if (argument.isEmpty() || argument.none { it == ' ' || it == '\t' || it == '"' }) {
+    if (argument.isEmpty()) {
+        return "\"\""
+    }
+    if (argument.none { it == ' ' || it == '\t' || it == '"' }) {
         return argument
     }
 

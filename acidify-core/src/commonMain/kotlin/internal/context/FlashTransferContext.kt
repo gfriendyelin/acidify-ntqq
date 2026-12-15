@@ -35,6 +35,9 @@ internal class FlashTransferContext(
         size: Long,
         onProgress: ((Long, Long) -> Unit)? = null,
     ): Boolean {
+        require(size > 0) { "FlashTransfer upload requires a non-empty file" }
+        // 协议 start/end 为 Int32，超过 Int.MAX_VALUE 的文件无法表示，显式拒绝而非溢出。
+        require(size <= Int.MAX_VALUE) { "FlashTransfer file too large: $size bytes (max ${Int.MAX_VALUE})" }
         val chunkCount = ((size + CHUNK_SIZE - 1) / CHUNK_SIZE).toInt()
         val sha1Stream = SHA1Stream()
         val sha1StateList = source.openAsyncReader().use { scanReader ->
@@ -55,18 +58,18 @@ internal class FlashTransferContext(
 
         source.openAsyncReader().use { uploadReader ->
             for (i in 0 until chunkCount) {
-                val chunkStart = i * CHUNK_SIZE
-                val chunkLength = minOf(CHUNK_SIZE.toLong(), size - chunkStart.toLong()).toInt()
+                val chunkStart = i.toLong() * CHUNK_SIZE
+                val chunkLength = minOf(CHUNK_SIZE.toLong(), size - chunkStart).toInt()
                 val uploadBuffer = ByteArray(chunkLength)
                 uploadReader.readFully(uploadBuffer)
                 val success = uploadChunk(
                     uKey = uKey,
                     appId = appId,
-                    start = chunkStart,
+                    start = chunkStart.toInt(),
                     sha1StateList = sha1StateList,
                     body = uploadBuffer,
                 )
-                val uploaded = (chunkStart + chunkLength).toLong()
+                val uploaded = chunkStart + chunkLength
                 val progress = uploaded * 100L / size
                 logger.d { "FlashTransfer upload progress: $progress%" }
                 if (!success) {

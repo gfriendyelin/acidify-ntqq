@@ -1,6 +1,6 @@
 package org.ntqqrev.acidify.internal.crypto.aes
 
-import kotlin.random.Random
+import org.ntqqrev.acidify.internal.crypto.secureRandomBytes
 
 internal object AesGcmProvider {
     private const val IV_SIZE = 12
@@ -9,7 +9,7 @@ internal object AesGcmProvider {
     fun encrypt(
         data: ByteArray,
         key: ByteArray,
-        iv: ByteArray = Random.nextBytes(IV_SIZE),
+        iv: ByteArray = secureRandomBytes(IV_SIZE),
     ): ByteArray {
         require(iv.size == IV_SIZE) { "AES-GCM IV must be $IV_SIZE bytes" }
 

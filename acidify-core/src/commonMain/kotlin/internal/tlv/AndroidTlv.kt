@@ -1,6 +1,7 @@
 package org.ntqqrev.acidify.internal.tlv
 
 import kotlinx.io.*
+import org.ntqqrev.acidify.internal.crypto.secureRandomBytes
 import org.ntqqrev.acidify.internal.crypto.tea.TEA
 import org.ntqqrev.acidify.internal.proto.login.AndroidTlvBody542
 import org.ntqqrev.acidify.internal.proto.system.AndroidDeviceReport
@@ -232,8 +233,8 @@ internal class AndroidTlv(
     fun tlv318() = writeTlv(0x318u) {}
 
     fun tlv400() = writeTlv(0x400u) {
-        val randomKey = Random.nextBytes(16)
-        val randSeed = Random.nextBytes(8)
+        val randomKey = secureRandomBytes(16)
+        val randSeed = secureRandomBytes(8)
         val plain = Buffer().apply {
             writeShort(1)
             writeLong(session.uin)
@@ -248,7 +249,7 @@ internal class AndroidTlv(
     }
 
     fun tlv401() = writeTlv(0x401u) {
-        writeBytes(Random.nextBytes(16))
+        writeBytes(secureRandomBytes(16))
     }
 
     fun tlv511() = writeTlv(0x511u) {

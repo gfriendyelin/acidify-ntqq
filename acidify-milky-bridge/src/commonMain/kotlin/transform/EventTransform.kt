@@ -126,7 +126,8 @@ internal suspend fun MilkyContext.transformBotEvent(event: BotEvent): Event? {
             data = Event.GroupAdminChange.Data(
                 groupId = event.groupUin,
                 userId = event.userUin,
-                operatorId = bot.getGroup(event.groupUin)?.getOwner()?.uin ?: 0L,
+                // 协议推送不携带操作者信息，未知操作者上报 0，不再冒充群主。
+                operatorId = 0L,
                 isSet = event.isSet,
             ),
         )

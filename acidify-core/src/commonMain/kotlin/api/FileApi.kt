@@ -410,15 +410,19 @@ public class FileApi internal constructor(
         client.config.identityResolver.resolveUid(friendUin)?.let { return it }
 
         var nextUin: Long? = null
+        var pageCount = 0
         do {
             val resp = client.callService(FetchFriends, FetchFriends.Req(nextUin))
+            val prevUin = nextUin
             nextUin = resp.nextUin
             client.config.identityResolver.recordAll(resp.friendDataList.map { it.uin to it.uid })
             val matched = resp.friendDataList.firstOrNull { it.uin == friendUin }?.uid
             if (!matched.isNullOrEmpty()) {
                 return matched
             }
-        } while (nextUin != null)
+            if (nextUin == prevUin) break
+            pageCount++
+        } while (nextUin != null && pageCount < FetchFriends.MAX_PAGES)
 
         return client.config.identityResolver.resolveUid(friendUin)
             ?: throw NoSuchElementException("Unable to resolve uid for friend uin $friendUin")

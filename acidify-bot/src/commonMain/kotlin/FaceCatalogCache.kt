@@ -2,6 +2,7 @@ package org.ntqqrev.acidify.bot
 
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -32,7 +33,7 @@ public class FaceCatalogCache(
 
     private val clientRef = atomic<AcidifyClient<*>?>(null)
     private val mutex = Mutex()
-    private val updating = atomic(false)
+    private val inFlight = atomic<CompletableDeferred<Unit>?>(null)
     private val initialized = atomic(false)
     private val entries = atomic<Map<String, FaceDetail>>(emptyMap())
     private val refreshJob = atomic<Job?>(null)
@@ -73,19 +74,26 @@ public class FaceCatalogCache(
 
     public suspend fun refresh() {
         val client = clientRef.value ?: return
-        if (!updating.compareAndSet(expect = false, update = true)) {
-            mutex.withLock { }
+        val deferred = CompletableDeferred<Unit>()
+        if (!inFlight.compareAndSet(expect = null, update = deferred)) {
+            // Another refresh is in progress; wait for it to finish instead of
+            // returning immediately with potentially stale data.
+            inFlight.value?.await()
             return
         }
-        mutex.withLock {
-            try {
+        try {
+            mutex.withLock {
                 val faces = client.faces.fetchSystemFaces()
                 val mapped = faces.associateBy { it.qSid }
                 entries.value = mapped
                 initialized.value = true
-            } finally {
-                updating.value = false
             }
+            deferred.complete(Unit)
+        } catch (e: Throwable) {
+            deferred.completeExceptionally(e)
+            throw e
+        } finally {
+            inFlight.compareAndSet(expect = deferred, update = null)
         }
     }
 

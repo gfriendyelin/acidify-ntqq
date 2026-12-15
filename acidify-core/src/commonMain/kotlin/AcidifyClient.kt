@@ -5,11 +5,13 @@ import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import org.ntqqrev.acidify.api.*
 import org.ntqqrev.acidify.event.ProtocolEvent
@@ -25,6 +27,7 @@ import org.ntqqrev.acidify.internal.service.Service
 import org.ntqqrev.acidify.internal.service.ServiceContext
 import org.ntqqrev.acidify.internal.service.system.Alive
 import org.ntqqrev.acidify.internal.service.system.Heartbeat
+import org.ntqqrev.acidify.internal.service.system.Offline
 import org.ntqqrev.acidify.internal.util.pbDecode
 import org.ntqqrev.acidify.logging.Logger
 import org.ntqqrev.acidify.model.*
@@ -32,6 +35,7 @@ import org.ntqqrev.acidify.spi.AndroidSignProvider
 import org.ntqqrev.acidify.spi.SecurityChannelTransport
 import org.ntqqrev.acidify.spi.SignProvider
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 public typealias PcClient = AcidifyClient<PcAuthApi>
 public typealias AndroidClient = AcidifyClient<AndroidAuthApi>
@@ -171,11 +175,11 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
                 }
             }
         },
-        onDisconnect = { reason, cause ->
+        onDisconnect = { reason, cause, kickInfo, reconnectable ->
             connectionStateMut.value = ConnectionState.Disconnected
             driver.securityChannel?.onOffline(kicked = false)
             clearSessionContexts()
-            eventsMut.emit(ProtocolEvent.Disconnected(reason, cause))
+            eventsMut.emit(ProtocolEvent.Disconnected(reason, cause, kickInfo, reconnectable))
         },
     )
 
@@ -308,29 +312,59 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
 
     internal suspend fun startHeartbeat() {
         transport.startHeartbeat {
-            var aliveCount = 0
+            var intervalSec = DEFAULT_HEARTBEAT_INTERVAL_SEC
+            var nextHeartbeat = TimeSource.Monotonic.markNow() + intervalSec.seconds
             while (isActive) {
-                aliveCount++
+                var shouldStop = false
                 try {
                     callService(Alive)
-                    if (aliveCount % 27 == 0) {
-                        callService(Heartbeat)
-                        aliveCount = 0
-                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ServiceException) {
-                    val reason = e.extra.ifEmpty { "Heartbeat rejected with code ${e.retCode}" }
-                    logger.e(e) { "Heartbeat invalidated session: $reason" }
-                    transport.disconnect(reason, e)
-                    break
+                    shouldStop = onHeartbeatInvalidated(e)
                 } catch (e: Exception) {
-                    logger.w(e) { "Heartbeat send failed" }
-                    if (!transport.isConnected) break
+                    logger.w(e) { "心跳保活发送失败" }
+                    if (!transport.isConnected) shouldStop = true
                 }
+                if (shouldStop) break
+
+                if (nextHeartbeat.hasPassedNow()) {
+                    try {
+                        val reportedInterval = callService(Heartbeat)
+                        if (reportedInterval > 0) {
+                            val adapted = reportedInterval.coerceIn(15L, 600L)
+                            if (adapted != intervalSec) {
+                                intervalSec = adapted
+                                logger.i { "服务端心跳间隔调整为 ${intervalSec}s" }
+                            }
+                        }
+                        nextHeartbeat = TimeSource.Monotonic.markNow() + intervalSec.seconds
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: ServiceException) {
+                        shouldStop = onHeartbeatInvalidated(e)
+                    } catch (e: Exception) {
+                        logger.w(e) { "心跳发送失败" }
+                        if (!transport.isConnected) shouldStop = true
+                    }
+                }
+                if (shouldStop) break
                 delay(10.seconds)
             }
         }
+    }
+
+    private suspend fun onHeartbeatInvalidated(e: ServiceException): Boolean {
+        val reason = e.extra.ifEmpty { "Heartbeat rejected with code ${e.retCode}" }
+        logger.e(e) { "Heartbeat invalidated session: $reason" }
+        // 心跳被拒不一定是凭据永久失效（可能是服务端瞬时错误），允许上层按重连策略
+        // 重新鉴权；凭据确实失效时重连流程会以 PermanentFailure 终止。
+        if (transport.markTerminalDisconnect(reason = reason, cause = e, reconnectable = true)) {
+            scope.launch {
+                transport.disconnect(reason = reason, cause = e, reconnectable = true)
+            }
+        }
+        return true
     }
 
     internal suspend fun stopHeartbeat() {
@@ -360,23 +394,59 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
     }
 
     private suspend fun handleKickPush(payload: ByteArray) {
-        val reason = try {
+        val kickInfo = try {
             val kick = payload.pbDecode<KickNT>()
-            "${kick.title}: ${kick.tip}"
+            KickInfo(
+                uin = kick.uin,
+                sameDevice = kick.sameDevice == 1,
+                title = kick.title,
+                tip = kick.tip,
+                appId = kick.appId,
+                instanceId = kick.instanceId,
+                kickedType = KickedType.from(kick.kickedType),
+                securityKickedType = kick.securityKickedType,
+            )
         } catch (_: Exception) {
+            null
+        }
+        val reason = if (kickInfo != null) {
+            listOf(kickInfo.title, kickInfo.tip)
+                .filter { it.isNotEmpty() }
+                .joinToString(": ")
+                .ifEmpty { "Kicked by server" }
+        } else {
             "Kicked by server"
         }
-        logger.w { "Received KickNT: $reason" }
-        if (reason.contains("失效") || reason.contains("过期") || reason.contains("重新登录")) {
-            (session as? PcSessionStore)?.apply {
-                a2 = ByteArray(0)
-                d2 = ByteArray(0)
-                d2Key = ByteArray(16)
-            }
+        val diagnostic = if (kickInfo != null) {
+            "$reason (uin=${kickInfo.uin}, sameDevice=${kickInfo.sameDevice}, kickedType=${kickInfo.kickedType})"
+        } else {
+            reason
+        }
+        logger.w { "Received KickNT: $diagnostic" }
+        if (!transport.markTerminalDisconnect(reason = reason, kickInfo = kickInfo, reconnectable = false)) {
+            return
         }
         driver.securityChannel?.onOffline(kicked = true)
         scope.launch {
-            transport.disconnect(reason)
+            withContext(NonCancellable) {
+                stopHeartbeat()
+                if (transport.isConnected) {
+                    try {
+                        callService(
+                            Offline,
+                            Offline.Req(userTrigger = false),
+                            timeoutMillis = 3_000L,
+                        )
+                    } catch (e: Exception) {
+                        logger.d { "被踢后发送 UnRegister 失败（已忽略）: ${e.message}" }
+                    }
+                }
+                transport.disconnect(
+                    reason = reason,
+                    kickInfo = kickInfo,
+                    reconnectable = false,
+                )
+            }
         }
     }
 
@@ -417,6 +487,8 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
         }
 
     public companion object {
+        private const val DEFAULT_HEARTBEAT_INTERVAL_SEC: Long = 270L
+
         public fun pc(
             appInfo: PcAppInfo,
             session: PcSessionStore,

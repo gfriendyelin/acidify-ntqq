@@ -18,13 +18,15 @@ import org.ntqqrev.acidify.internal.util.pbEncode
 import org.ntqqrev.acidify.internal.util.writeBytes
 import kotlin.time.Clock
 
-internal object KeyExchange : NoInputService<KeyExchange.Result>(
+internal class KeyExchange : NoInputService<KeyExchange.Result>(
     "trpc.login.ecdh.EcdhService.SsoKeyExchange",
 ) {
     private val verifyHashKey =
         "e2733bf403149913cbf80c7a95168bd4ca6935ee53cd39764beebe2e007e3aee".hexToByteArray()
     private val serverPublicKey =
         "049d1423332735980edabe7e9ea451b3395b6f35250db8fc56f25889f628cbae3e8e73077914071eeebc108f4e0170057792bb17aa303af652313d17c1ac815e79".hexToByteArray()
+
+    // Fresh ephemeral key pair per exchange so the shared secret is never reused across logins/renewals.
     private val prime256V1 = Ecdh.generateKeyPair(Ecdh.Prime256V1)
 
     override val ssoEncryptType: EncryptType = EncryptType.WithEmptyKey

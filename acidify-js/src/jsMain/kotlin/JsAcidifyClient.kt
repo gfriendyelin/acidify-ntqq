@@ -1,5 +1,6 @@
 package org.ntqqrev.acidify.js
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.promise
 import org.ntqqrev.acidify.AcidifyClient
@@ -48,7 +49,13 @@ public class JsAcidifyClient private constructor(
     public fun onEvent(handler: (JsProtocolEvent) -> Unit): () -> Unit {
         val job = client.scope.launch {
             client.events.collect { event ->
-                handler(event.toJs())
+                try {
+                    handler(event.toJs())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    console.error("acidify: onEvent handler threw", e)
+                }
             }
         }
         return { job.cancel() }
@@ -57,7 +64,13 @@ public class JsAcidifyClient private constructor(
     public fun onConnectionState(handler: (JsConnectionState) -> Unit): () -> Unit {
         val job = client.scope.launch {
             client.connectionState.collect { state ->
-                handler(state.toJs())
+                try {
+                    handler(state.toJs())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    console.error("acidify: onConnectionState handler threw", e)
+                }
             }
         }
         return { job.cancel() }
@@ -138,7 +151,13 @@ private fun buildClientConfig(
     } ?: defaults.minLogLevel
     val logHandler = if (onLog != null) {
         LogHandler { level, tag, message, throwable ->
-            onLog(level.name, tag, message, throwable?.stackTraceToString() ?: throwable?.message)
+            try {
+                onLog(level.name, tag, message, throwable?.stackTraceToString() ?: throwable?.message)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                console.error("acidify: onLog handler threw", e)
+            }
         }
     } else {
         defaults.logHandler

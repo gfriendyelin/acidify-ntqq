@@ -19,10 +19,13 @@ import org.ntqqrev.acidify.internal.service.EncryptType
 import org.ntqqrev.acidify.internal.service.RequestType
 import org.ntqqrev.acidify.internal.util.readUInt32BE
 import org.ntqqrev.acidify.logging.Logger
+import org.ntqqrev.acidify.model.KickInfo
 import org.ntqqrev.acidify.model.RawSsoPacket
 import org.ntqqrev.acidify.model.SsoResponse
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
+
+private const val MAX_SSO_FRAME_SIZE = 16 * 1024 * 1024 // 16MiB
 
 /**
  * Explicit-lifecycle MSF TCP/SSO transport.
@@ -38,7 +41,12 @@ internal class PacketTransport(
     private val onOutgoing: (command: String, sequence: Int, payload: ByteArray) -> Unit,
     private val onResponse: (SsoResponse) -> Unit,
     private val onPush: suspend (RawSsoPacket.Push) -> Unit,
-    private val onDisconnect: suspend (String, Throwable?) -> Unit,
+    private val onDisconnect: suspend (
+        reason: String,
+        cause: Throwable?,
+        kickInfo: KickInfo?,
+        reconnectable: Boolean,
+    ) -> Unit,
 ) {
     private val lifecycleMutex = Mutex()
     private val sequence = atomic(Random.nextInt(0x10000, 0x20000))
@@ -50,6 +58,25 @@ internal class PacketTransport(
     fun nextSequence(): Int = sequence.getAndIncrement()
 
     suspend fun connect() {
+        while (true) {
+            val stale = lifecycleMutex.withLock {
+                val existing = activeSession.value
+                if (existing != null && !existing.isDisconnected) return
+                if (existing != null) {
+                    existing to activeSession.compareAndSet(existing, null)
+                } else {
+                    null
+                }
+            } ?: break
+            // Reap the failed session before installing a new one so its teardown
+            // cannot race with the new session and leak the selector manager.
+            if (stale.second) {
+                teardownSession(stale.first, "Reaping failed session", null)
+            } else {
+                // Another path already owns the teardown; wait for it to finish.
+                stale.first.tornDown.await()
+            }
+        }
         lifecycleMutex.withLock {
             val existing = activeSession.value
             if (existing != null && !existing.isDisconnected) return
@@ -74,11 +101,39 @@ internal class PacketTransport(
         }
     }
 
-    suspend fun disconnect(reason: String = "Disconnected by client", cause: Throwable? = null) {
+    fun markTerminalDisconnect(
+        reason: String,
+        cause: Throwable? = null,
+        kickInfo: KickInfo? = null,
+        reconnectable: Boolean = false,
+    ): Boolean {
+        val session = activeSession.value ?: return false
+        return session.markTerminalDisconnect(
+            TerminalDisconnect(
+                reason = reason,
+                cause = cause,
+                kickInfo = kickInfo,
+                reconnectable = reconnectable,
+            ),
+        )
+    }
+
+    suspend fun disconnect(
+        reason: String = "Disconnected by client",
+        cause: Throwable? = null,
+        kickInfo: KickInfo? = null,
+        reconnectable: Boolean = true,
+    ) {
         val session = lifecycleMutex.withLock {
             activeSession.getAndSet(null)
         } ?: return
-        teardownSession(session, reason, cause)
+        teardownSession(
+            session = session,
+            reason = reason,
+            cause = cause,
+            kickInfo = kickInfo,
+            reconnectable = reconnectable,
+        )
     }
 
     suspend fun startHeartbeat(block: suspend CoroutineScope.() -> Unit) {
@@ -167,6 +222,9 @@ internal class PacketTransport(
                     onResponse(sso)
                     continue
                 }
+                if (session.isTerminating) {
+                    continue
+                }
                 if (session.recentPushSequences.isDuplicate(sso.sequence)) {
                     logger.v { "Ignoring duplicate push [seq=${sso.sequence}] <- ${sso.command}" }
                     continue
@@ -200,28 +258,58 @@ internal class PacketTransport(
         session: ActiveSession,
         reason: String,
         cause: Throwable?,
+        kickInfo: KickInfo? = null,
+        reconnectable: Boolean = true,
         fromReader: Boolean = false,
     ) {
-        val error = IOException(reason, cause)
-        val firstDisconnect = session.abort(error)
-        session.stopHeartbeat()
-        if (!fromReader) {
-            session.readerJob?.cancelAndJoin()
-        }
-        session.pending.failAll(error)
+        val terminal = session.terminalDisconnectOrNull()
+        val finalReason = terminal?.reason ?: reason
+        val finalCause = terminal?.cause ?: cause
+        val finalKickInfo = terminal?.kickInfo ?: kickInfo
+        val finalReconnectable = terminal?.reconnectable ?: reconnectable
+
+        val error = IOException(finalReason, finalCause)
         try {
-            withTimeout(5_000L.milliseconds) {
-                session.socket.socketContext.join()
+            val firstDisconnect = session.abort(error)
+            session.stopHeartbeat()
+            if (!fromReader) {
+                val reader = session.readerJob
+                if (reader != null) {
+                    if (reader === currentCoroutineContext()[Job]) {
+                        reader.cancel()
+                    } else {
+                        reader.cancelAndJoin()
+                    }
+                }
             }
-        } catch (_: Throwable) {
-            // Best-effort wait for socket teardown.
+            session.pending.failAll(error)
+            try {
+                withTimeout(5_000L.milliseconds) {
+                    session.socket.socketContext.join()
+                }
+            } catch (_: TimeoutCancellationException) {
+                // Best-effort wait for socket teardown.
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Best-effort wait for socket teardown.
+            } finally {
+                session.selectorManager.close()
+            }
+            if (firstDisconnect) {
+                onDisconnect(finalReason, finalCause, finalKickInfo, finalReconnectable)
+            }
         } finally {
-            session.selectorManager.close()
-        }
-        if (firstDisconnect) {
-            onDisconnect(reason, cause)
+            session.tornDown.complete(Unit)
         }
     }
+
+    private data class TerminalDisconnect(
+        val reason: String,
+        val cause: Throwable?,
+        val kickInfo: KickInfo?,
+        val reconnectable: Boolean,
+    )
 
     private class ActiveSession(
         val socket: Socket,
@@ -233,17 +321,27 @@ internal class PacketTransport(
         private val heartbeatMutex = Mutex()
         private var heartbeatJob: Job? = null
         private val failure = atomic<Throwable?>(null)
+        private val terminalDisconnect = atomic<TerminalDisconnect?>(null)
 
         var readerJob: Job? = null
+        val tornDown = CompletableDeferred<Unit>()
         val pending = PendingRequests()
         val recentPushSequences = RecentPushSequenceCache(2048)
 
         val isDisconnected: Boolean
             get() = failure.value != null
 
+        val isTerminating: Boolean
+            get() = terminalDisconnect.value != null
+
+        fun markTerminalDisconnect(info: TerminalDisconnect): Boolean =
+            terminalDisconnect.compareAndSet(null, info)
+
+        fun terminalDisconnectOrNull(): TerminalDisconnect? = terminalDisconnect.value
+
         suspend fun readFrame(): ByteArray {
             val packetLength = input.readByteArray(4).readUInt32BE(0)
-            if (packetLength < 4L || packetLength > Int.MAX_VALUE.toLong()) {
+            if (packetLength < 4L || packetLength > MAX_SSO_FRAME_SIZE.toLong()) {
                 throw IOException("Invalid SSO frame length: $packetLength")
             }
             return input.readByteArray(packetLength.toInt() - 4)
@@ -279,9 +377,17 @@ internal class PacketTransport(
         }
 
         suspend fun stopHeartbeat() {
+            val currentJob = currentCoroutineContext()[Job]
             heartbeatMutex.withLock {
-                heartbeatJob?.cancelAndJoin()
+                val job = heartbeatJob
                 heartbeatJob = null
+                if (job != null) {
+                    if (job === currentJob) {
+                        job.cancel()
+                    } else {
+                        job.cancelAndJoin()
+                    }
+                }
             }
         }
 

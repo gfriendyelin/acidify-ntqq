@@ -4,10 +4,10 @@ import kotlinx.io.Buffer
 import kotlinx.io.readByteArray
 import kotlinx.io.writeUShort
 import org.ntqqrev.acidify.internal.crypto.hash.SHA256
+import org.ntqqrev.acidify.internal.crypto.secureRandomBytes
 import org.ntqqrev.acidify.internal.util.Prefix
 import org.ntqqrev.acidify.internal.util.reader
 import org.ntqqrev.acidify.internal.util.writeBytes
-import kotlin.random.Random
 import kotlin.time.TimeSource
 
 internal object POW {
@@ -113,7 +113,7 @@ internal object POW {
     }
 
     fun generateTlv548(): ByteArray {
-        val src = Random.nextBytes(128).also { it[0] = 21 }
+        val src = secureRandomBytes(128).also { it[0] = 21 }
 
         val cnt = 10_000
         val dst = addBigEndian(src, cnt)

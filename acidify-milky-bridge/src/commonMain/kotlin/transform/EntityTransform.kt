@@ -3,6 +3,7 @@ package org.ntqqrev.acidify.milky.transform
 import org.ntqqrev.acidify.bot.entity.BotFriend
 import org.ntqqrev.acidify.bot.entity.BotGroup
 import org.ntqqrev.acidify.bot.entity.BotGroupMember
+import org.ntqqrev.acidify.milky.api.MilkyApiException
 import org.ntqqrev.acidify.model.GroupMemberRole
 import org.ntqqrev.acidify.model.Peer
 import org.ntqqrev.acidify.model.RequestState
@@ -170,7 +171,7 @@ internal fun Peer.toMilkyScene(): String = when (this) {
 internal fun String.toEventType(): Int = when (this) {
     "join_request" -> 1
     "invited_join_request" -> 22
-    else -> throw IllegalArgumentException("Unknown notification type: $this")
+    else -> throw MilkyApiException(-400, "Unknown notification type: $this")
 }
 
 internal fun Int.toMilkyReactionType(): String = when (this) {
@@ -182,5 +183,5 @@ internal fun Int.toMilkyReactionType(): String = when (this) {
 internal fun String.toIntReactionType(): Int = when (this) {
     "face" -> 1
     "emoji" -> 2
-    else -> throw IllegalArgumentException("Unknown reaction type: $this")
+    else -> throw MilkyApiException(-400, "Unknown reaction type: $this")
 }

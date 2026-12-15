@@ -3,6 +3,7 @@ package org.ntqqrev.acidify.spi
 import io.ktor.client.*
 import io.ktor.client.call.*
 import io.ktor.client.engine.*
+import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
 import io.ktor.http.*
@@ -18,10 +19,16 @@ public class AndroidUrlSignProvider(
     public val url: String,
     public val httpProxy: String? = null,
     httpClient: HttpClient? = null,
-) : AndroidSignProvider {
+) : AndroidSignProvider, AutoCloseable {
     private val base = Url(url)
+    private val ownsClient = httpClient == null
 
     private val client: HttpClient = httpClient ?: HttpClient {
+        install(HttpTimeout) {
+            requestTimeoutMillis = 30_000
+            connectTimeoutMillis = 15_000
+            socketTimeoutMillis = 30_000
+        }
         install(ContentNegotiation) {
             json(Json { ignoreUnknownKeys = true })
         }
@@ -131,6 +138,10 @@ public class AndroidUrlSignProvider(
             throw UrlSignException(respBody.msg, respBody.code)
         }
         return respBody.data.hexToByteArray()
+    }
+
+    override fun close() {
+        if (ownsClient) client.close()
     }
 }
 

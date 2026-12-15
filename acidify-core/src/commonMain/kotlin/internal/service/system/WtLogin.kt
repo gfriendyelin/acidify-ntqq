@@ -6,6 +6,7 @@ import org.ntqqrev.acidify.exception.UnstableNetworkException
 import org.ntqqrev.acidify.exception.WtLoginException
 import org.ntqqrev.acidify.internal.crypto.ecdh.Ecdh
 import org.ntqqrev.acidify.internal.crypto.pow.POW
+import org.ntqqrev.acidify.internal.crypto.secureRandomBytes
 import org.ntqqrev.acidify.internal.crypto.tea.TEA
 import org.ntqqrev.acidify.internal.proto.login.AndroidTlvBody543
 import org.ntqqrev.acidify.internal.proto.login.TlvBody543
@@ -21,7 +22,6 @@ import org.ntqqrev.acidify.model.AndroidAppInfo
 import org.ntqqrev.acidify.model.AndroidSessionStore
 import org.ntqqrev.acidify.model.PcAppInfo
 import org.ntqqrev.acidify.model.PcSessionStore
-import kotlin.random.Random
 import kotlin.time.Clock
 
 internal abstract class WtLogin<T, R>(
@@ -54,7 +54,7 @@ internal abstract class WtLogin<T, R>(
             // encrypt head
             writeByte(1)
             writeByte(1)
-            writeBytes(Random.nextBytes(16))
+            writeBytes(secureRandomBytes(16))
             writeUShort(0x102u)
             writeBytes(secp192k1.packPublic(true), Prefix.UINT_16 or Prefix.LENGTH_ONLY)
             writeBytes(encrypted)
@@ -80,10 +80,12 @@ internal abstract class WtLogin<T, R>(
     abstract class TransEmp<T, R>(val transEmpSubCmd: Short) : WtLogin<T, R>("trans_emp", 2066) {
         override fun buildWtLoginPayload(ctx: ServiceContext, payload: T): ByteArray {
             val tlvPack = buildCode2DPayload(ctx, payload)
+            val bodyLen = 43 + tlvPack.size + 1
+            require(bodyLen <= 0xFFFF) { "TransEmp payload too large: $bodyLen bytes" }
             val requestBody = Buffer().apply {
                 writeInt(Clock.System.now().epochSeconds.toInt())
                 writeByte(0x2)
-                writeShort((43 + tlvPack.size + 1).toShort())
+                writeShort(bodyLen.toShort())
                 writeShort(transEmpSubCmd)
                 writeBytes(ByteArray(21))
                 writeByte(0x3)
@@ -94,6 +96,7 @@ internal abstract class WtLogin<T, R>(
                 writeBytes(tlvPack)
                 writeByte(0x3)
             }
+            require(requestBody.size <= 0xFFFF) { "TransEmp request body too large: ${requestBody.size} bytes" }
             val packet = Buffer().apply {
                 writeByte(0x0)
                 writeShort(requestBody.size.toShort())
@@ -268,17 +271,25 @@ internal abstract class WtLogin<T, R>(
         ): Result {
             val session = ctx.session as PcSessionStore
             if (state.toInt() == 0) {
-                val tlv119 = tlvPack[0x119u]!!
+                val tlv119 = tlvPack[0x119u]
+                    ?: error("WtLogin success payload missing tlv 0x119")
                 val internalTlvPack = TEA.decrypt(tlv119, session.tgtgt).parseTlv()
                 return Result(
-                    d2Key = internalTlvPack[0x305u]!!,
-                    uid = internalTlvPack[0x543u]!!.pbDecode<TlvBody543>().layer1.layer2.uid,
-                    a2 = internalTlvPack[0x10Au]!!,
-                    d2 = internalTlvPack[0x143u]!!,
-                    encryptedA1 = internalTlvPack[0x106u]!!,
+                    d2Key = internalTlvPack[0x305u]
+                        ?: error("WtLogin success payload missing tlv 0x305 (d2Key)"),
+                    uid = (internalTlvPack[0x543u]
+                        ?: error("WtLogin success payload missing tlv 0x543 (uid)"))
+                        .pbDecode<TlvBody543>().layer1.layer2.uid,
+                    a2 = internalTlvPack[0x10Au]
+                        ?: error("WtLogin success payload missing tlv 0x10A (a2)"),
+                    d2 = internalTlvPack[0x143u]
+                        ?: error("WtLogin success payload missing tlv 0x143 (d2)"),
+                    encryptedA1 = internalTlvPack[0x106u]
+                        ?: error("WtLogin success payload missing tlv 0x106 (encryptedA1)"),
                 )
             } else {
-                val tlv146 = tlvPack[0x146u]!!.reader()
+                val tlv146 = (tlvPack[0x146u]
+                    ?: error("WtLogin failure payload missing tlv 0x146")).reader()
                 val code = tlv146.readInt()
                 val tag = tlv146.readPrefixedString(Prefix.UINT_16 or Prefix.LENGTH_ONLY)
                 val message = tlv146.readPrefixedString(Prefix.UINT_16 or Prefix.LENGTH_ONLY)
@@ -316,10 +327,12 @@ internal abstract class WtLogin<T, R>(
                 }
                 if (code == 237 && 0x543u in tlvPack) {
                     val tlv543 = tlvPack[0x543u]!!.pbDecode<AndroidTlvBody543>()
+                    val verifyUrl = tlv543.buttonInfo.actions.firstNotNullOfOrNull { a -> a.url }
+                        ?: throw WtLoginException(code, tag, message)
                     throw UnstableNetworkException(
                         tag = tag,
                         msg = message,
-                        manualVerifyUrl = tlv543.buttonInfo.actions.firstNotNullOf { a -> a.url },
+                        manualVerifyUrl = verifyUrl,
                     )
                 }
                 throw WtLoginException(code, tag, message)

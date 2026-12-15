@@ -1,6 +1,6 @@
 package org.ntqqrev.acidify.internal.crypto.tea
 
-import kotlin.random.Random
+import org.ntqqrev.acidify.internal.crypto.secureRandomBytes
 
 internal object TEA {
     /**
@@ -117,6 +117,7 @@ private class TeaSession {
         this.padding = 0
         this.preCrypt = 0
         this.crypt = 0
+        require(bArr2.size == 16) { "TEA key must be 16 bytes, got ${bArr2.size}" }
         this.key = bArr2
         this.header = true
         val i5 = (i3 + 10) % 8
@@ -223,7 +224,11 @@ private class TeaSession {
     }
 
     private fun rand(): Int {
-        return Random.nextInt()
+        val b = secureRandomBytes(4)
+        return (b[0].toInt() and 0xFF shl 24) or
+            (b[1].toInt() and 0xFF shl 16) or
+            (b[2].toInt() and 0xFF shl 8) or
+            (b[3].toInt() and 0xFF)
     }
 
     fun decryptRange(bArr: ByteArray, bArr2: ByteArray): ByteArray? {
@@ -232,6 +237,7 @@ private class TeaSession {
         var i4 = 0
         this.preCrypt = 0
         this.crypt = 0
+        require(bArr2.size == 16) { "TEA key must be 16 bytes, got ${bArr2.size}" }
         this.key = bArr2
         val i5 = i2 + 8
         var bArr3 = ByteArray(i5)

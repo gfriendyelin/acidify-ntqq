@@ -12,16 +12,12 @@ import org.ntqqrev.acidify.milky.event.eventWebhook
 context(ctx: MilkyContext)
 public fun Route.configureMilky() {
     val _ = route("/api") {
-        if (ctx.httpAccessToken.isNotEmpty()) {
-            apiAuth()
-        }
+        apiAuth()
         apiLoginProtect()
         apiRoutes()
     }
     val _ = route("/event") {
-        if (ctx.httpAccessToken.isNotEmpty()) {
-            eventAuth()
-        }
+        eventAuth()
         eventWebSocket()
         eventSse()
     }

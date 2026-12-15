@@ -9,18 +9,22 @@ import org.ntqqrev.yogurt.YogurtApp.config
 import org.ntqqrev.yogurt.YogurtApp.t
 import org.ntqqrev.yogurt.util.isCausedByAddrInUse
 import kotlin.jvm.JvmName
-import kotlin.time.Duration.Companion.milliseconds
 
 fun main() {
     val server = YogurtApp.createServer()
     try {
         server.start(wait = false)
-        server.onSigint {
-            server.stop(gracePeriodMillis = 2000L, timeoutMillis = 5000L)
-        }
+        val shutdownHook = { server.stop(gracePeriodMillis = 2000L, timeoutMillis = 5000L) }
+        server.onSigint(shutdownHook)
         runBlocking {
-            delay(Long.MAX_VALUE.milliseconds)
+            while (!shutdownRequested()) {
+                delay(200)
+            }
         }
+        // posix native：信号处理器只置位，这里在主线程执行优雅停机
+        t.println("收到关闭信号，正在关闭...")
+        shutdownHook()
+        halt(0)
     } catch (e: Throwable) {
         if (e.isCausedByAddrInUse()) {
             t.println(

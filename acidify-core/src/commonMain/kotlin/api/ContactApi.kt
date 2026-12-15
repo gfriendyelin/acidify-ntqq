@@ -27,10 +27,12 @@ public class ContactApi internal constructor(
      */
     public suspend fun fetchFriends(): List<FriendInfo> {
         var nextUin: Long? = null
+        var pageCount = 0
         val rawFriendDataList = mutableListOf<FriendInfo>()
         val categories = mutableMapOf<Int, String>()
         do {
             val resp = client.callService(FetchFriends, FetchFriends.Req(nextUin))
+            val prevUin = nextUin
             nextUin = resp.nextUin
             rawFriendDataList += resp.friendDataList
             resp.categories.forEach { (id, name) ->
@@ -38,7 +40,9 @@ public class ContactApi internal constructor(
                     categories[id] = name
                 }
             }
-        } while (nextUin != null)
+            if (nextUin == prevUin) break
+            pageCount++
+        } while (nextUin != null && pageCount < FetchFriends.MAX_PAGES)
 
         val result = rawFriendDataList.map { data ->
             val resolvedCategoryName = categories[data.categoryId]
@@ -94,6 +98,61 @@ public class ContactApi internal constructor(
      */
     public suspend fun setFriendRemark(friendUin: Long, remark: String) {
         setFriendRemark(Peer.Friend(friendUin), remark)
+    }
+
+    /**
+     * Fetches all friend categories ordered by [FriendCategory.sortId].
+     */
+    public suspend fun fetchFriendCategories(): List<FriendCategory> =
+        client.callService(FetchFriendCategories)
+
+    /**
+     * Creates a new friend category with [name] and returns the created [FriendCategory].
+     *
+     * When [sortId] is `null`, appends the new category after the current highest `sortId`
+     * (matching NTQQ's `max_category_sort_id + 1` behavior).
+     */
+    public suspend fun createFriendCategory(name: String, sortId: Int? = null): FriendCategory {
+        val resolvedSortId = sortId ?: ((fetchFriendCategories().maxOfOrNull { it.sortId } ?: 0) + 1)
+        return client.callService(CreateFriendCategory, CreateFriendCategory.Req(name, resolvedSortId))
+    }
+
+    /**
+     * Deletes the friend category with [categoryId].
+     */
+    public suspend fun deleteFriendCategory(categoryId: Int) {
+        client.callService(DeleteFriendCategory, categoryId)
+    }
+
+    /**
+     * Reorders friend categories to match the order of [categoryIds] (`sortId = 0, 1, 2, ...`).
+     *
+     * Existing category names are fetched first and preserved in the update request to match
+     * NTQQ's `resortCategory` behavior.
+     */
+    public suspend fun reorderFriendCategories(categoryIds: List<Int>) {
+        if (categoryIds.isEmpty()) return
+        val existingNames = fetchFriendCategories().associate { it.id to it.name }
+        val items = categoryIds.mapIndexed { index, categoryId ->
+            UpdateFriendCategories.Item(
+                id = categoryId,
+                name = existingNames[categoryId],
+                sortId = index,
+            )
+        }
+        client.callService(UpdateFriendCategories, UpdateFriendCategories.Req(items))
+    }
+
+    /**
+     * Renames the friend category with [categoryId] to [name] without changing its order.
+     */
+    public suspend fun renameFriendCategory(categoryId: Int, name: String) {
+        client.callService(
+            UpdateFriendCategories,
+            UpdateFriendCategories.Req(
+                items = listOf(UpdateFriendCategories.Item(id = categoryId, name = name, sortId = null)),
+            ),
+        )
     }
 
     /**

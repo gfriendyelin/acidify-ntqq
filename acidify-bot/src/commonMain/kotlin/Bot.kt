@@ -3,9 +3,11 @@ package org.ntqqrev.acidify.bot
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
 import org.ntqqrev.acidify.AcidifyClient
 import org.ntqqrev.acidify.api.AndroidAuthApi
 import org.ntqqrev.acidify.api.AuthApi
@@ -51,10 +53,19 @@ public class Bot<out A : AuthApi>(
             it.attach(client)
         } ?: FaceCatalogCache(client, botConfig.faceRefreshInterval)
 
-    private val eventsMut = MutableSharedFlow<BotEvent>(
-        extraBufferCapacity = 100,
+    private val droppedEventCount = atomic(0L)
+
+    // 有界缓冲 + DROP_OLDEST：慢订阅者落后超过缓冲时丢弃最旧事件，
+    // 通过 onUndeliveredElement 计数并告警，不再静默丢弃。
+    private val eventsChannel = Channel<BotEvent>(
+        capacity = 100,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        onUndeliveredElement = { event ->
+            val total = droppedEventCount.incrementAndGet()
+            logger.w { "事件缓冲已满，丢弃最旧事件 ${event::class.simpleName}（累计丢弃 $total）" }
+        },
     )
+    private val eventsMut = MutableSharedFlow<BotEvent>()
     public val events: SharedFlow<BotEvent> = eventsMut.asSharedFlow()
 
     private val eventEnricher = EventEnricher(this)
@@ -79,6 +90,11 @@ public class Bot<out A : AuthApi>(
 
     public fun startRuntime() {
         if (!runtimeStarted.compareAndSet(expect = false, update = true)) return
+        val _ = client.scope.launch {
+            for (event in eventsChannel) {
+                eventsMut.emit(event)
+            }
+        }
         eventEnricher.start(client.scope)
         reconnectSupervisor.start(client.scope)
         faceCatalog.start(client.scope)
@@ -89,6 +105,7 @@ public class Bot<out A : AuthApi>(
         faceCatalog.stop()
         eventEnricher.stop()
         reconnectSupervisor.stop()
+        eventsChannel.close()
         runtimeStarted.value = false
         client.close()
     }
@@ -212,7 +229,7 @@ public class Bot<out A : AuthApi>(
     ): SendMessageResult = client.messages.send(Peer.Group(groupUin), segments, options)
 
     internal suspend fun emitEvent(event: BotEvent) {
-        eventsMut.emit(event)
+        val _ = eventsChannel.trySend(event)
     }
 
     internal suspend fun onOnlineCompleted() {
@@ -261,6 +278,10 @@ public class Bot<out A : AuthApi>(
 
     internal suspend fun invalidateFriend(uin: Long) {
         friendCache.invalidateKey(uin)
+    }
+
+    internal suspend fun invalidateFriends() {
+        friendCache.invalidate()
     }
 
     internal suspend fun invalidateGroup(uin: Long) {

@@ -4,6 +4,8 @@ import io.ktor.client.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -23,6 +25,7 @@ import org.ntqqrev.acidify.model.message.MessageScene
 import org.ntqqrev.acidify.spi.MediaSource
 import org.ntqqrev.acidify.spi.readFully
 import org.ntqqrev.acidify.spi.use
+import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration.Companion.milliseconds
 
 internal class HighwayContext(
@@ -66,6 +69,14 @@ internal class HighwayContext(
         }
     }
 
+    private suspend fun invalidateSession(info: HighwaySessionInfo) = sessionMutex.withLock {
+        if (highwayHost == info.host && highwayPort == info.port && sigSession.contentEquals(info.sigSession)) {
+            highwayHost = ""
+            highwayPort = 0
+            sigSession = ByteArray(0)
+        }
+    }
+
     private suspend fun fetchHighwaySessionLocked(): HighwaySessionInfo {
         val highwayInfo = client.callService(FetchHighwayInfo)
         val (host, port) = highwayInfo.servers[1]?.firstOrNull()
@@ -86,27 +97,40 @@ internal class HighwayContext(
         timeout: Long = 1200_000L, // 1200 seconds
         onProgress: ((Long, Long) -> Unit)? = null,
     ) {
-        val sessionInfo = ensureSession()
-        try {
-            withTimeout(timeout.milliseconds) {
-                val session = HttpSession(
-                    client = client,
-                    logger = logger,
-                    httpClient = client.httpClient,
-                    highwayHost = sessionInfo.host,
-                    highwayPort = sessionInfo.port,
-                    sigSession = sessionInfo.sigSession,
-                    cmd = cmd,
-                    source = source,
-                    dataSize = dataSize,
-                    md5 = md5,
-                    extendInfo = extendInfo,
-                    onProgress = onProgress,
-                )
-                session.upload()
+        var retried = false
+        while (true) {
+            val sessionInfo = ensureSession()
+            try {
+                withTimeout(timeout.milliseconds) {
+                    val session = HttpSession(
+                        client = client,
+                        logger = logger,
+                        httpClient = client.httpClient,
+                        highwayHost = sessionInfo.host,
+                        highwayPort = sessionInfo.port,
+                        sigSession = sessionInfo.sigSession,
+                        cmd = cmd,
+                        source = source,
+                        dataSize = dataSize,
+                        md5 = md5,
+                        extendInfo = extendInfo,
+                        onProgress = onProgress,
+                    )
+                    session.upload()
+                }
+                return
+            } catch (e: TimeoutCancellationException) {
+                if (e.coroutine !== coroutineContext[Job]) throw e
+                invalidateSession(sessionInfo)
+                throw Exception("Highway upload timed out (${timeout / 1000}s)")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                invalidateSession(sessionInfo)
+                if (retried) throw e
+                retried = true
+                logger.w { "Highway upload failed, refreshing session and retrying: ${e.message}" }
             }
-        } catch (_: TimeoutCancellationException) {
-            throw Exception("Highway upload timed out (${timeout / 1000}s)")
         }
     }
 
@@ -186,7 +210,8 @@ internal class HighwayContext(
     ): ByteArray {
         val msgInfo = uploadResp.msgInfoBuf.pbDecode<MsgInfo>()
         val msgInfoBodyList: List<MsgInfoBody> = msgInfo.msgInfoBody
-        val index = msgInfoBodyList[0].index
+        val index = msgInfoBodyList.firstOrNull()?.index
+            ?: error("Upload response contains no msgInfoBody")
         val subFileInfo = subFileInfoIdx?.let { uploadResp.subFileInfos.getOrNull(it) }
         val ipv4s = subFileInfo?.iPv4s ?: uploadResp.iPv4s
 
@@ -403,7 +428,11 @@ internal class HighwayContext(
                 }
                 setBody(frame)
             }
-            val (responseHead, _) = unpackFrame(response.readRawBytes())
+            val responseBytes = response.readRawBytes()
+            if (!response.status.isSuccess()) {
+                throw Exception("[Highway] HTTP upload failed with status ${response.status}")
+            }
+            val (responseHead, _) = unpackFrame(responseBytes)
 
             val headData = responseHead.pbDecode<RespDataHighwayHead>()
             val errorCode = headData.errorCode
@@ -461,6 +490,9 @@ internal class HighwayContext(
 
             val headLen = frame.readUInt32BE(1).toInt()
             val bodyLen = frame.readUInt32BE(5).toInt()
+            require(headLen >= 0 && bodyLen >= 0 && 9L + headLen + bodyLen + 1 == frame.size.toLong()) {
+                "Invalid Highway frame lengths: head=$headLen body=$bodyLen frame=${frame.size}"
+            }
             val head = frame.copyOfRange(9, 9 + headLen)
             val body = frame.copyOfRange(9 + headLen, 9 + headLen + bodyLen)
 

@@ -1,7 +1,7 @@
 package org.ntqqrev.acidify.internal.crypto.ecdh
 
 import org.ntqqrev.acidify.internal.crypto.hash.MD5
-import kotlin.random.Random
+import org.ntqqrev.acidify.internal.crypto.secureRandomBytes
 
 internal fun EcdhCurve.toEllipticCurve(): EllipticCurve = when (this) {
     EcdhCurve.Secp192K1 -> EllipticCurve.secp192k1
@@ -118,13 +118,10 @@ internal class PureEcdhProvider : EcdhProvider {
     }
 
     companion object {
-        private val random = Random.Default
-
         private fun generateSecret(curve: EllipticCurve): IntArray {
-            val bytes = ByteArray(curve.byteSize)
             val candidate = curve.field.alloc()
             do {
-                random.nextBytes(bytes)
+                val bytes = secureRandomBytes(curve.byteSize)
                 curve.field.fromBigEndianBytes(bytes, 0, bytes.size, candidate)
             } while (curve.field.isZero(candidate) || curve.field.compare(candidate, curve.n) >= 0)
             return candidate

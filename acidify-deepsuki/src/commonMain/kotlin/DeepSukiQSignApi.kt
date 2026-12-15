@@ -5,6 +5,7 @@ import io.ktor.client.call.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import org.ntqqrev.acidify.exception.UrlSignException
@@ -152,6 +153,8 @@ internal class DeepSukiQSignApi(
                 contentType(ContentType.Application.Json)
                 setBody(QSignChannelCloseBody(machineId = machineId))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Best-effort cleanup.
         }
@@ -166,9 +169,13 @@ internal class DeepSukiQSignApi(
             return ChannelBatch(supported = false, requests = emptyList())
         }
         if (resp.status != HttpStatusCode.OK) {
-            throw UrlSignException("channel HTTP ${resp.status.value}: ${resp.bodyAsText()}", resp.status.value)
+            val detail = resp.bodyAsText().take(200)
+            throw UrlSignException("channel HTTP ${resp.status.value}: $detail", resp.status.value)
         }
         val parsed = resp.body<QSignChannelResponse>()
+        if (!parsed.ok) {
+            throw UrlSignException(parsed.error ?: "channel $path returned ok=false", -1)
+        }
         return ChannelBatch(supported = true, requests = parsed.requests)
     }
 }

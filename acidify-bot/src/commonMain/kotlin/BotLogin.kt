@@ -36,7 +36,7 @@ public suspend fun PcBot.login(
 
     if (session.a2.isNotEmpty()) {
         try {
-            client.auth.online()
+            client.auth.online(userTriggered = false)
             onOnlineCompleted()
             return
         } catch (e: CancellationException) {
@@ -49,7 +49,7 @@ public suspend fun PcBot.login(
     if (session.encryptedA1.isNotEmpty()) {
         when (val renewal = client.auth.renewTickets()) {
             is TicketRenewalResult.Success -> {
-                client.auth.online()
+                client.auth.online(userTriggered = false)
                 onOnlineCompleted()
                 return
             }

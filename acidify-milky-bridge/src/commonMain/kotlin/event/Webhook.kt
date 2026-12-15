@@ -37,7 +37,8 @@ internal fun Application.eventWebhook() {
             val bot = dependencies.resolve<Bot<*>>()
             val logger = bot.client.createLogger("WebhookModule")
             // One collector per endpoint so a stalled endpoint cannot hold back the others.
-            // Once its in-flight limit is reached, the collector suspends and eventFlow drops the oldest events.
+            // Once its in-flight limit is reached, the collector suspends and MilkyContext's
+            // bounded event buffer drops the oldest events (with a warning log).
             ctx.webhookEndpoints.forEach { webhook ->
                 val _ = launch {
                     val inFlight = Semaphore(WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT)

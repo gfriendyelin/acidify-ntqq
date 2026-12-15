@@ -76,6 +76,12 @@ public class PcAuthApi internal constructor(
         confirmed: QrCodePollResult.Confirmed,
         unusualSig: ByteArray? = null,
     ): PcSessionStore {
+        // 登录包构建依赖这些字段，必须先写入；失败时回滚，避免残留脏凭据。
+        val oldUin = pcSession.uin
+        val oldUid = pcSession.uid
+        val oldTgtgt = pcSession.tgtgt
+        val oldEncryptedA1 = pcSession.encryptedA1
+        val oldNoPicSig = pcSession.noPicSig
         pcSession.apply {
             uin = confirmed.uin
             tgtgt = confirmed.tgtgt
@@ -83,38 +89,55 @@ public class PcAuthApi internal constructor(
             noPicSig = confirmed.noPicSig
         }
 
-        if (unusualSig == null) {
-            val loginResult = client.callService(WtLogin.PCLogin, authenticating = true)
-            withContext(NonCancellable) {
-                pcSession.uid = loginResult.uid
-                pcSession.updateCredentials(
-                    a1 = loginResult.encryptedA1,
-                    a2 = loginResult.a2,
-                    d2 = loginResult.d2,
-                    d2Key = loginResult.d2Key,
-                )
-                client.emitSessionUpdated()
-            }
-        } else {
-            when (val result = client.callService(NTLogin.UnusualEasyLogin, authenticating = true)) {
-                is NTLogin.UnusualEasyLogin.Result.Success -> {
-                    withContext(NonCancellable) {
-                        pcSession.updateCredentials(
-                            a1 = result.tickets.a1,
-                            a2 = result.tickets.a2,
-                            d2 = result.tickets.d2,
-                            d2Key = result.tickets.d2Key,
-                        )
-                        client.emitSessionUpdated()
-                    }
+        try {
+            if (unusualSig == null) {
+                val loginResult = client.callService(WtLogin.PCLogin, authenticating = true)
+                withContext(NonCancellable) {
+                    pcSession.uid = loginResult.uid
+                    pcSession.updateCredentials(
+                        a1 = loginResult.encryptedA1,
+                        a2 = loginResult.a2,
+                        d2 = loginResult.d2,
+                        d2Key = loginResult.d2Key,
+                    )
+                    client.emitSessionUpdated()
                 }
+            } else {
+                when (val result = client.callService(NTLogin.UnusualEasyLogin, authenticating = true)) {
+                    is NTLogin.UnusualEasyLogin.Result.Success -> {
+                        withContext(NonCancellable) {
+                            if (oldUin != confirmed.uin) {
+                                // 换账号登录：旧账号 uid 不再有效；UnusualEasyLogin 响应不含 uid，
+                                // 只能留空待下次完整登录补齐。
+                                pcSession.uid = ""
+                            }
+                            pcSession.updateCredentials(
+                                a1 = result.tickets.a1,
+                                a2 = result.tickets.a2,
+                                d2 = result.tickets.d2,
+                                d2Key = result.tickets.d2Key,
+                            )
+                            client.emitSessionUpdated()
+                        }
+                        if (pcSession.uid.isEmpty()) {
+                            client.logger.w { "UnusualEasyLogin 成功但响应不含 uid，依赖 uid 的功能可能受限" }
+                        }
+                    }
 
-                is NTLogin.UnusualEasyLogin.Result.Failure -> throw WtLoginException(
-                    code = result.error.errCode.toInt(),
-                    tag = result.error.strTipsTitle,
-                    msg = result.error.strTipsContent,
-                )
+                    is NTLogin.UnusualEasyLogin.Result.Failure -> throw WtLoginException(
+                        code = result.error.errCode.toInt(),
+                        tag = result.error.strTipsTitle,
+                        msg = result.error.strTipsContent,
+                    )
+                }
             }
+        } catch (e: Throwable) {
+            pcSession.uin = oldUin
+            pcSession.uid = oldUid
+            pcSession.tgtgt = oldTgtgt
+            pcSession.encryptedA1 = oldEncryptedA1
+            pcSession.noPicSig = oldNoPicSig
+            throw e
         }
         return pcSession
     }
@@ -126,46 +149,69 @@ public class PcAuthApi internal constructor(
         if (pcSession.encryptedA1.isEmpty()) {
             return TicketRenewalResult.Rejected(-1, "MissingA1", "No A1 credential available for renewal")
         }
-        val keyExchange = client.callService(KeyExchange, authenticating = true)
+        val keyExchange = client.callService(KeyExchange(), authenticating = true)
+        val oldKeySig = pcSession.keySig
+        val oldExchangeKey = pcSession.exchangeKey
+        val oldUnusualCookies = pcSession.unusualCookies
         pcSession.keySig = keyExchange.sessionTicket
         pcSession.exchangeKey = keyExchange.sessionKey
         pcSession.unusualCookies = null
 
-        return when (val result = client.callService(NTLogin.EasyLogin, authenticating = true)) {
-            is NTLogin.EasyLogin.Result.Success -> {
-                withContext(NonCancellable) {
-                    pcSession.updateCredentials(
-                        a1 = result.tickets.a1,
-                        a2 = result.tickets.a2,
-                        d2 = result.tickets.d2,
-                        d2Key = result.tickets.d2Key,
-                    )
-                    client.emitSessionUpdated()
+        return try {
+            when (val result = client.callService(NTLogin.EasyLogin, authenticating = true)) {
+                is NTLogin.EasyLogin.Result.Success -> {
+                    withContext(NonCancellable) {
+                        pcSession.updateCredentials(
+                            a1 = result.tickets.a1,
+                            a2 = result.tickets.a2,
+                            d2 = result.tickets.d2,
+                            d2Key = result.tickets.d2Key,
+                        )
+                        client.emitSessionUpdated()
+                    }
+                    TicketRenewalResult.Success(pcSession)
                 }
-                TicketRenewalResult.Success(pcSession)
+
+                is NTLogin.EasyLogin.Result.UnusualDevice ->
+                    // 后续 UnusualEasyLogin 仍需本次 KeyExchange 的密钥，保留新值。
+                    TicketRenewalResult.UnusualDevice(result.unusualSig)
+
+                is NTLogin.EasyLogin.Result.Failure -> {
+                    pcSession.keySig = oldKeySig
+                    pcSession.exchangeKey = oldExchangeKey
+                    pcSession.unusualCookies = oldUnusualCookies
+                    TicketRenewalResult.Rejected(
+                        code = result.error.errCode.toInt(),
+                        title = result.error.strTipsTitle,
+                        message = result.error.strTipsContent,
+                    )
+                }
             }
-
-            is NTLogin.EasyLogin.Result.UnusualDevice ->
-                TicketRenewalResult.UnusualDevice(result.unusualSig)
-
-            is NTLogin.EasyLogin.Result.Failure -> TicketRenewalResult.Rejected(
-                code = result.error.errCode.toInt(),
-                title = result.error.strTipsTitle,
-                message = result.error.strTipsContent,
-            )
+        } catch (e: Throwable) {
+            pcSession.keySig = oldKeySig
+            pcSession.exchangeKey = oldExchangeKey
+            pcSession.unusualCookies = oldUnusualCookies
+            throw e
         }
     }
 
-    override suspend fun online() {
+    /** 扫码登录等用户主动上线：RegisterProxy.SsoInfoSync 按 userTriggered=true 注册。 */
+    override suspend fun online() = online(userTriggered = true)
+
+    /**
+     * PC 上线注册（对齐 DeepSukiQQNT）。
+     * 扫码上线传 true；已保存票据恢复 / 断线重连传 false。
+     */
+    public suspend fun online(userTriggered: Boolean) {
         client.driver.securityChannel?.beforeOnline()
-        client.callService(Online)
+        client.callService(PcOnline(userTriggered = userTriggered))
         client.markOnline()
     }
 
     override suspend fun offline() {
         try {
             client.stopHeartbeat()
-            client.callService(Offline)
+            client.callService(Offline, Offline.Req(userTrigger = true))
         } finally {
             withContext(NonCancellable) {
                 client.markOffline()

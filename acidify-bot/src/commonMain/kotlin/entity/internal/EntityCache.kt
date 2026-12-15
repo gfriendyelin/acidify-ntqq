@@ -1,6 +1,7 @@
 package org.ntqqrev.acidify.bot.entity.internal
 
 import kotlinx.atomicfu.atomic
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -8,7 +9,7 @@ internal class EntityCache<K, V>(
     private val fetchAll: suspend () -> Map<K, V>,
 ) {
     private val mutex = Mutex()
-    private val updating = atomic(false)
+    private val inFlight = atomic<CompletableDeferred<Unit>?>(null)
     private val initialized = atomic(false)
     private val entries = atomic<Map<K, V>>(emptyMap())
 
@@ -33,18 +34,25 @@ internal class EntityCache<K, V>(
     }
 
     suspend fun update() {
-        if (!updating.compareAndSet(expect = false, update = true)) {
-            mutex.withLock { }
+        val deferred = CompletableDeferred<Unit>()
+        if (!inFlight.compareAndSet(expect = null, update = deferred)) {
+            // Another update is in progress; wait for it to finish instead of
+            // returning immediately with potentially stale data.
+            inFlight.value?.await()
             return
         }
-        mutex.withLock {
-            try {
+        try {
+            mutex.withLock {
                 val fetched = fetchAll()
                 entries.value = fetched
                 initialized.value = true
-            } finally {
-                updating.value = false
             }
+            deferred.complete(Unit)
+        } catch (e: Throwable) {
+            deferred.completeExceptionally(e)
+            throw e
+        } finally {
+            inFlight.compareAndSet(expect = deferred, update = null)
         }
     }
 

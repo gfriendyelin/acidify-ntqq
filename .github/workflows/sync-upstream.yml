@@ -5,6 +5,11 @@ on:
     - cron: '0 4 * * *'   # 每天北京时间 12:00 自动检查上游更新
   workflow_dispatch:
 
+# 同步涉及 rebase + force-with-lease 推送，禁止并发且不取消进行中的同步。
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
 permissions:
   contents: write
   packages: write

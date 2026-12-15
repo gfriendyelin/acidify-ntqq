@@ -5,7 +5,7 @@ package org.ntqqrev.acidify.internal.crypto.aes
 import kotlin.experimental.xor
 import kotlin.jvm.JvmName
 import kotlin.jvm.JvmStatic
-import kotlin.random.Random
+import org.ntqqrev.acidify.internal.crypto.secureRandomBytes
 
 /**
  * AES modes of operation (ECB, CBC, CTR, GCM).
@@ -341,6 +341,7 @@ internal class GCM(key: ByteArray, private val tagSize: GcmHelper.TagSize = GcmH
     }
 
     fun decrypt(ciphertext: ByteArray, iv: ByteArray, tag: ByteArray, aad: ByteArray = ByteArray(0)): ByteArray {
+        require(tag.size == tagSize.bytes) { "GCM tag must be ${tagSize.bytes} bytes, got ${tag.size}" }
         ctx.start(iv)
 
         if (aad.isNotEmpty()) {
@@ -388,7 +389,7 @@ internal class GCM(key: ByteArray, private val tagSize: GcmHelper.TagSize = GcmH
 
 // Generate random IV/nonce
 internal fun generateRandomIv(size: Int = AesCore.AES_BLOCK_SIZE): ByteArray {
-    return Random.nextBytes(size)
+    return secureRandomBytes(size)
 }
 
 // Helper function to create AES cipher with automatic mode detection

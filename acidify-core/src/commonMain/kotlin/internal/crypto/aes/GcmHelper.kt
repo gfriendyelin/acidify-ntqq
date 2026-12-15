@@ -218,6 +218,7 @@ internal object GcmHelper {
         private var aadLen: Long = 0
         private var ctLen: Long = 0
         private var initialized = false
+        private var finalizedTag: ByteArray? = null
 
         fun init(key: ByteArray) {
             keySchedule.expandKey(key)
@@ -236,6 +237,7 @@ internal object GcmHelper {
             aadLen = 0
             ctLen = 0
             authTag.fill(0)
+            finalizedTag = null
 
             if (iv.size == 12) {
                 // If IV is 96 bits, J0 = IV || 0^31 || 1
@@ -313,36 +315,48 @@ internal object GcmHelper {
 
         fun finish(tag: ByteArray, tagOffset: Int = 0) {
             if (!initialized) return
+            require(tagOffset >= 0 && tagOffset <= tag.size) { "Invalid tag offset" }
 
-            // Append length block [len(A)]64 || [len(C)]64
-            val lenBlock = ByteArray(16)
-            val aadBits = aadLen * 8
-            val ctBits = ctLen * 8
+            // Cache the finalized tag so finish()/verify() are idempotent:
+            // the GHASH length block must only be absorbed once per start() cycle.
+            val finalTag = finalizedTag ?: run {
+                // Append length block [len(A)]64 || [len(C)]64
+                val lenBlock = ByteArray(16)
+                val aadBits = aadLen * 8
+                val ctBits = ctLen * 8
 
-            // Store lengths in big-endian format
-            for (i in 7 downTo 0) {
-                lenBlock[7 - i] = (aadBits shr (i * 8)).toByte()
-                lenBlock[15 - i] = (ctBits shr (i * 8)).toByte()
+                // Store lengths in big-endian format
+                for (i in 7 downTo 0) {
+                    lenBlock[7 - i] = (aadBits shr (i * 8)).toByte()
+                    lenBlock[15 - i] = (ctBits shr (i * 8)).toByte()
+                }
+
+                ghash.ghash(authTag, 0, lenBlock, 0, 16)
+
+                // T = GCTR(J0, S)
+                val computed = ByteArray(16)
+                gctr(authTag, 0, computed, 0, 16, J0, keySchedule)
+                finalizedTag = computed
+                computed
             }
 
-            ghash.ghash(authTag, 0, lenBlock, 0, 16)
-
-            // T = GCTR(J0, S)
-            val finalTag = ByteArray(16)
-            gctr(authTag, 0, finalTag, 0, 16, J0, keySchedule)
-
-            // Copy requested tag length
+            // Copy requested tag length (truncated tags are valid for TagSize < TAG_128)
             val tagLen = minOf(tag.size - tagOffset, 16)
             finalTag.copyInto(tag, tagOffset, 0, tagLen)
         }
 
         fun verify(tag: ByteArray, tagOffset: Int = 0): Boolean {
+            if (!initialized) return false
+            val tagLen = tag.size - tagOffset
+            // Reject empty/truncated (<96-bit) and oversized tags instead of silently
+            // comparing fewer bytes; a short tag must never authenticate ciphertext.
+            if (tagOffset < 0 || tagLen < 12 || tagLen > 16) return false
+
             val computedTag = ByteArray(16)
             finish(computedTag)
 
-            // Constant-time comparison
+            // Constant-time comparison over the full provided tag length
             var diff = 0
-            val tagLen = minOf(tag.size - tagOffset, 16)
             for (i in 0 until tagLen) {
                 diff = diff or (tag[tagOffset + i].toInt() xor computedTag[i].toInt())
             }

@@ -91,7 +91,7 @@ private fun <T : Any, R : Any> Route.serve(handler: MilkyApiHandler<T, R>) {
                         else -> ApiGeneralResponse(
                             status = "failed",
                             retcode = -500,
-                            message = "Internal error: ${e.message}",
+                            message = "Internal error",
                         )
                     }
                 }
@@ -115,7 +115,7 @@ private fun <T : Any, R : Any> Route.serve(handler: MilkyApiHandler<T, R>) {
                 ApiGeneralResponse(
                     status = "failed",
                     retcode = -500,
-                    message = "Internal error: ${e.message}",
+                    message = "Internal error",
                 )
             )
         }

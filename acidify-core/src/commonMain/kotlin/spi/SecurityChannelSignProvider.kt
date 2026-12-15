@@ -39,5 +39,5 @@ public interface SecurityChannelSignProvider : SignProvider {
 
     public fun onOffline(kicked: Boolean) {}
 
-    public fun close() {}
+    public suspend fun close() {}
 }

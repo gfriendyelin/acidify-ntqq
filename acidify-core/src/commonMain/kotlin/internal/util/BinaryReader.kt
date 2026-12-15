@@ -42,8 +42,12 @@ internal class BinaryReader(val bytes: ByteArray) {
 
     fun readULong(): ULong = readLong().toULong()
 
-    fun readBytes(length: Int): ByteArray =
-        bytes.copyOfRange(position, position + length).also { position += length }
+    fun readBytes(length: Int): ByteArray {
+        require(length >= 0 && length <= remaining) {
+            "readBytes($length) out of bounds: position=$position, size=${bytes.size}"
+        }
+        return bytes.copyOfRange(position, position + length).also { position += length }
+    }
 
     fun readBytes(): ByteArray = readBytes(remaining)
 
@@ -54,12 +58,13 @@ internal class BinaryReader(val bytes: ByteArray) {
     fun readString(length: Int): String = readBytes(length).decodeToString()
 
     fun skip(length: Int) {
+        require(length >= 0 && length <= remaining) {
+            "skip($length) out of bounds: position=$position, size=${bytes.size}"
+        }
         position += length
     }
 
-    fun discard(length: Int) {
-        position += length
-    }
+    fun discard(length: Int) = skip(length)
 
     private fun readLength(prefix: Prefix): UInt {
         val prefixLength = prefix.getPrefixLength()

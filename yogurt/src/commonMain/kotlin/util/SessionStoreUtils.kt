@@ -6,6 +6,10 @@ import io.ktor.server.plugins.di.*
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.launch
+import kotlinx.io.files.Path
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import org.ntqqrev.acidify.bot.Bot
 import org.ntqqrev.acidify.event.ProtocolEvent
 import org.ntqqrev.acidify.model.AndroidSessionStore
@@ -29,11 +33,16 @@ fun loadAndroidSession(uin: Long, password: String): AndroidSessionStore = withF
     if (!Paths.androidSessionStore.exists) {
         return@withFs AndroidSessionStore.empty(uin, password).also {
             t.println("未找到 Android SessionStore，正在创建新的 SessionStore 并保存到文件...")
-            Paths.androidSessionStore.writeText(it.toJson())
+            saveSessionJson(Paths.androidSessionStore, it.toJsonWithoutPassword())
         }
     }
     val saved = AndroidSessionStore.fromJson(Paths.androidSessionStore.readText())
-    if (saved.uin == uin && saved.password == password) {
+    if (saved.uin == uin) {
+        // 密码只来自配置文件，不落盘；旧版本文件中残留的密码在此清除
+        if (saved.password.isNotEmpty()) {
+            saveSessionJson(Paths.androidSessionStore, saved.toJsonWithoutPassword())
+        }
+        saved.password = password
         saved
     } else {
         t.println(TextColors.yellow("现有 Android SessionStore 与配置不匹配，正在创建新 SessionStore..."))
@@ -45,18 +54,29 @@ fun Application.configureSessionStoreAutoSave() = launch(start = CoroutineStart.
     val bot = dependencies.resolve<Bot<*>>()
     val logger = bot.client.createLogger("SessionStore")
     bot.client.events.filterIsInstance<ProtocolEvent.SessionUpdated>().collect { event ->
-        withFs {
-            when (val session = event.session) {
-                is PcSessionStore -> {
-                    Paths.pcSessionStore.writeText(session.toJson())
-                    logger.i { "PC SessionStore 已保存至 ${Paths.pcSessionStore.absolute}" }
-                }
+        when (val session = event.session) {
+            is PcSessionStore -> {
+                saveSessionJson(Paths.pcSessionStore, session.toJson())
+                logger.i { "PC SessionStore 已保存至 ${withFs { Paths.pcSessionStore.absolute }}" }
+            }
 
-                is AndroidSessionStore -> {
-                    Paths.androidSessionStore.writeText(session.toJson())
-                    logger.i { "Android SessionStore 已保存至 ${Paths.androidSessionStore.absolute}" }
-                }
+            is AndroidSessionStore -> {
+                saveSessionJson(Paths.androidSessionStore, session.toJsonWithoutPassword())
+                logger.i { "Android SessionStore 已保存至 ${withFs { Paths.androidSessionStore.absolute }}" }
             }
         }
     }
+}
+
+/** 临时文件 + 原子重命名，避免写入中途崩溃导致会话文件损坏。 */
+private fun saveSessionJson(path: Path, json: String) = withFs {
+    val tmp = Path("$path.tmp")
+    tmp.writeText(json)
+    tmp.moveTo(path)
+}
+
+/** 序列化时剔除 password 字段，避免明文密码落盘（不修改内存中的会话对象）。 */
+private fun AndroidSessionStore.toJsonWithoutPassword(): String {
+    val obj = Json.parseToJsonElement(toJson()).jsonObject
+    return JsonObject(obj.filterKeys { it != "password" }).toString()
 }

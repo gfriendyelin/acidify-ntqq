@@ -3,10 +3,12 @@ package org.ntqqrev.acidify.spi
 import io.ktor.client.*
 import io.ktor.client.call.*
 import io.ktor.client.engine.*
+import io.ktor.client.plugins.*
 import io.ktor.client.plugins.auth.*
 import io.ktor.client.plugins.auth.providers.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
+import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.serialization.SerialName
@@ -26,11 +28,17 @@ public class LagrangeUrlSignProvider(
     public val fallbackUin: Long = 0L,
     public val httpProxy: String? = null,
     httpClient: HttpClient? = null,
-) : SignProvider {
+) : SignProvider, AutoCloseable {
     private val signUrl = Url(url)
     private val jsonModule = Json { ignoreUnknownKeys = true }
+    private val ownsClient = httpClient == null
 
     private val client: HttpClient = httpClient ?: HttpClient {
+        install(HttpTimeout) {
+            requestTimeoutMillis = 30_000
+            connectTimeoutMillis = 15_000
+            socketTimeoutMillis = 30_000
+        }
         install(ContentNegotiation) {
             json(jsonModule)
         }
@@ -76,6 +84,10 @@ public class LagrangeUrlSignProvider(
                 ),
             )
         }
+        if (!resp.status.isSuccess()) {
+            resp.cancel()
+            throw UrlSignException(resp.status.description, resp.status.value)
+        }
         val respBody = resp.body<LagrangeUrlSignResponse>()
         if (respBody.code != 0 || respBody.value == null) {
             throw UrlSignException(respBody.message ?: "", respBody.code)
@@ -86,6 +98,10 @@ public class LagrangeUrlSignProvider(
             token = value.token.hexToByteArray(),
             extra = value.extra.hexToByteArray(),
         )
+    }
+
+    override fun close() {
+        if (ownsClient) client.close()
     }
 }
 

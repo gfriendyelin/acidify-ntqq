@@ -79,6 +79,12 @@ internal class InfoSyncContext(
     }
 
     internal suspend fun registerInfoSync(reqRandom: Int): PendingInfoSync = stateMutex.withLock {
+        // Cancel any previous pending sync so its waiters fail fast instead of hanging
+        activeInfoSync?.let { old ->
+            old.graceJob?.cancel()
+            old.graceJob = null
+            old.done.cancel()
+        }
         val pending = PendingInfoSync(reqRandom)
         activeInfoSync = pending
         pending

@@ -16,6 +16,10 @@ on:
       - '**.md'
   workflow_dispatch:
 
+concurrency:
+  group: build-yogurt-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   id-token: write
   contents: write

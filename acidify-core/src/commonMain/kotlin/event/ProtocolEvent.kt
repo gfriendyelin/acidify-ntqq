@@ -1,6 +1,7 @@
 package org.ntqqrev.acidify.event
 
 import org.ntqqrev.acidify.model.GroupMsgMask
+import org.ntqqrev.acidify.model.KickInfo
 import org.ntqqrev.acidify.model.Peer
 import org.ntqqrev.acidify.model.SessionStore
 import org.ntqqrev.acidify.model.message.IncomingMessage
@@ -22,6 +23,8 @@ public sealed interface ProtocolEvent {
     public data class Disconnected(
         public val reason: String,
         public val cause: Throwable? = null,
+        public val kickInfo: KickInfo? = null,
+        public val reconnectable: Boolean = true,
     ) : ProtocolEvent
 
     // ======== Messages & Files ========
@@ -92,6 +95,26 @@ public sealed interface ProtocolEvent {
         public val friendUid: String,
         public val enabled: Boolean,
     ) : ProtocolEvent
+
+    /**
+     * Friend special care setting change push (`0x210_0x27` SNS flag keys `13573`, `13572`, `13580`).
+     *
+     * Each nullable property is non-null only when that corresponding flag was updated in this push.
+     * When [isSpecialCareZone] transitions to `true`, [isSpecialCare] is also set to `true` to match NTQQ behavior.
+     */
+    public data class FriendSpecialCareChanged(
+        public val friendUin: Long? = null,
+        public val friendUid: String,
+        public val isSpecialCare: Boolean? = null,
+        public val isSpecialCareZone: Boolean? = null,
+        public val specialCareRingId: String? = null,
+    ) : ProtocolEvent
+
+    /**
+     * Raw server notification that friend categories were added, deleted, renamed, reordered,
+     * or had members moved (`0x210_0x27`, `op` in `0..4`); does not trigger an implicit RPC.
+     */
+    public data object FriendCategoriesChanged : ProtocolEvent
 
     public data class PinChanged(
         public val peer: Peer,

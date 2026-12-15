@@ -24,8 +24,9 @@ internal fun ByteArray.readUInt32BE(offset: Int): Long {
 internal fun ByteArray.reader() = BinaryReader(this)
 
 internal fun Sink.writeString(value: String, prefix: Prefix = Prefix.NONE) {
-    this.writeLength(value.length.toUInt(), prefix)
-    this.writeText(value)
+    val bytes = value.encodeToByteArray()
+    this.writeLength(bytes.size.toUInt(), prefix)
+    this.writeFully(bytes)
 }
 
 internal fun Sink.writeBytes(value: ByteArray, prefix: Prefix = (Prefix.NONE)) {
@@ -75,8 +76,18 @@ private fun Sink.writeLength(length: UInt, prefix: Prefix) {
     val writtenLength = length + (if (includePrefix) prefixLength else 0).toUInt()
 
     when (prefixLength) {
-        1 -> this.writeByte(writtenLength.toByte())
-        2 -> this.writeUShort(writtenLength.toUShort())
+        1 -> {
+            require(writtenLength <= UByte.MAX_VALUE.toUInt()) {
+                "length $writtenLength overflows UINT_8 prefix"
+            }
+            this.writeByte(writtenLength.toByte())
+        }
+        2 -> {
+            require(writtenLength <= UShort.MAX_VALUE.toUInt()) {
+                "length $writtenLength overflows UINT_16 prefix"
+            }
+            this.writeUShort(writtenLength.toUShort())
+        }
         4 -> this.writeUInt(writtenLength)
         else -> {}
     }
@@ -95,16 +106,6 @@ private fun Source.readLength(prefix: Prefix): UInt {
 }
 
 // ======== Int Operations ========
-
-internal fun Source.readShortLittleEndian(): Short {
-    val value = this.readShort()
-    return if (value.toInt() < 0) (value.toInt() + Short.MAX_VALUE * 2).toShort() else value
-}
-
-internal fun Source.readIntLittleEndian(): Int {
-    val value = this.readInt()
-    return if (value < 0) (value + Int.MAX_VALUE * 2) else value
-}
 
 internal fun Int.encodeToBigEndian(): ByteArray {
     val result = ByteArray(4)
