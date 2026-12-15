@@ -8,17 +8,24 @@ import io.ktor.server.routing.*
 /**
  * 统一的 HTTP 鉴权：
  * - 配置了 accessToken 时，校验 `Authorization: Bearer <token>`（常数时间比较）；
+ *   allowQueryToken=true 时额外接受 `access_token` 查询参数（供浏览器原生
+ *   EventSource/WebSocket 使用，它们无法自定义请求头）；
  * - 未配置 accessToken 时，仅放行 Host 为本机地址的同源请求（拒绝浏览器跨域调用
  *   与 DNS rebinding），避免默认配置下任意网页控制本机 Bot。
  */
 context(ctx: MilkyContext)
-public fun Route.configureHttpAuth() {
+public fun Route.configureHttpAuth(allowQueryToken: Boolean = false) {
     val _ = install(createRouteScopedPlugin("MilkyHttpAuth") {
         onCall { call ->
             val logger = ctx.bot.client.createLogger("HttpAuthPlugin")
             if (ctx.httpAccessToken.isNotEmpty()) {
                 val provided = call.request.headers[HttpHeaders.Authorization].orEmpty()
-                if (!constantTimeEquals(provided, "Bearer ${ctx.httpAccessToken}")) {
+                val headerOk = constantTimeEquals(provided, "Bearer ${ctx.httpAccessToken}")
+                val queryOk = allowQueryToken && constantTimeEquals(
+                    call.request.queryParameters["access_token"].orEmpty(),
+                    ctx.httpAccessToken,
+                )
+                if (!headerOk && !queryOk) {
                     logger.i { "${call.request.local.remoteAddress} 未携带正确的 access token，拒绝访问" }
                     call.respond(HttpStatusCode.Unauthorized)
                 }
