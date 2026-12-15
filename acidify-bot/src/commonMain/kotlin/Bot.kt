@@ -57,7 +57,7 @@ public class Bot<out A : AuthApi>(
 
     // 有界缓冲 + DROP_OLDEST：慢订阅者落后超过缓冲时丢弃最旧事件，
     // 通过 onUndeliveredElement 计数并告警，不再静默丢弃。
-    private val eventsChannel = Channel<BotEvent>(
+    private fun newEventsChannel(): Channel<BotEvent> = Channel(
         capacity = 100,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
         onUndeliveredElement = { event ->
@@ -65,6 +65,9 @@ public class Bot<out A : AuthApi>(
             logger.w { "事件缓冲已满，丢弃最旧事件 ${event::class.simpleName}（累计丢弃 $total）" }
         },
     )
+
+    // shutdown() 会关闭通道；startRuntime() 重启时必须重建，否则 trySend 永远静默失败。
+    private val eventsChannel = atomic(newEventsChannel())
     // 有界缓冲 + DROP_OLDEST：emit 不挂起，慢订阅者只丢自己的最旧事件，互不拖累。
     private val eventsMut = MutableSharedFlow<BotEvent>(
         extraBufferCapacity = 100,
@@ -94,8 +97,12 @@ public class Bot<out A : AuthApi>(
 
     public fun startRuntime() {
         if (!runtimeStarted.compareAndSet(expect = false, update = true)) return
+        if (eventsChannel.value.isClosedForSend) {
+            eventsChannel.value = newEventsChannel()
+        }
+        val channel = eventsChannel.value
         val _ = client.scope.launch {
-            for (event in eventsChannel) {
+            for (event in channel) {
                 eventsMut.emit(event)
             }
         }
@@ -109,7 +116,7 @@ public class Bot<out A : AuthApi>(
         faceCatalog.stop()
         eventEnricher.stop()
         reconnectSupervisor.stop()
-        eventsChannel.close()
+        eventsChannel.value.close()
         runtimeStarted.value = false
         client.close()
     }
@@ -233,7 +240,10 @@ public class Bot<out A : AuthApi>(
     ): SendMessageResult = client.messages.send(Peer.Group(groupUin), segments, options)
 
     internal suspend fun emitEvent(event: BotEvent) {
-        val _ = eventsChannel.trySend(event)
+        val result = eventsChannel.value.trySend(event)
+        if (result.isFailure) {
+            logger.w { "事件通道已关闭，丢弃事件 ${event::class.simpleName}" }
+        }
     }
 
     internal suspend fun onOnlineCompleted() {
