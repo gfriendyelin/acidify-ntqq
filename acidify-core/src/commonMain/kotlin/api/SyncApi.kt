@@ -239,7 +239,7 @@ public class SyncApi internal constructor(
             // received, stepping back one second when the server indicates more data
             // may remain so same-timestamp messages are re-fetched instead of skipped.
             val c2cTruncated = friendSessions.any { !it.isComplete } ||
-                !acc.c2cMsgCookie.isNullOrEmpty()
+                acc.c2cMsgCookie?.isNotEmpty() == true
             val fetchedC2cTime = friendSessions.flatMap { it.messages }.maxOfOrNull { it.timestamp } ?: 0L
             val nextC2cLastMsgTime = maxOf(
                 cursor.c2cLastMsgTime,
