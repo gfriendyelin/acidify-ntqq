@@ -24,7 +24,7 @@ internal fun String.escapeHttp(entities: Map<String, String> = builtinHttpEntiti
 
 private fun codePointToString(codePoint: Int): String? =
     if (codePoint in 0..0x10FFFF && codePoint !in 0xD800..0xDFFF) {
-        String(Char.toChars(codePoint))
+        Char.toChars(codePoint).concatToString()
     } else {
         null
     }

@@ -97,12 +97,25 @@ public class ReconnectSupervisor internal constructor(
             // 重连循环仍在运行（含 Success 收尾阶段）：记录事件，由循环收尾时复查，
             // 避免收尾期间掉线被忽略导致永久离线。
             pendingDisconnect.value = event
-            return
+            // 复查：job 可能恰好在存入前后完成。若已完成则与收尾 drain 原子竞争，
+            // 拿到事件的一方负责处理，保证事件不滞留也不被处理两次。
+            if (reconnectJob.value?.isActive == true) return
+            if (pendingDisconnect.getAndSet(null) == null) return
         }
 
         pendingDisconnect.value = null
         val job = scope.launch {
             runReconnectLoop(event.reason, event.cause)
+        }
+        job.invokeOnCompletion { cause ->
+            // 正常收尾后仍可能有掉线事件落在 Success 分支 drain 之后、job 完成之前
+            // 的窗口里，这里补一次 drain；getAndSet 保证与 onDisconnected 的复查互斥。
+            if (cause == null && !shutdownRequested.value) {
+                val pending = pendingDisconnect.getAndSet(null)
+                if (pending != null) {
+                    val _ = scope.launch { onDisconnected(scope, pending) }
+                }
+            }
         }
         reconnectJob.getAndSet(job)?.cancel()
     }

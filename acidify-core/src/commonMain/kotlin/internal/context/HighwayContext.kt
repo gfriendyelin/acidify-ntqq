@@ -5,11 +5,9 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
 import kotlinx.io.readByteArray
 import org.ntqqrev.acidify.AcidifyClient
@@ -25,7 +23,6 @@ import org.ntqqrev.acidify.model.message.MessageScene
 import org.ntqqrev.acidify.spi.MediaSource
 import org.ntqqrev.acidify.spi.readFully
 import org.ntqqrev.acidify.spi.use
-import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration.Companion.milliseconds
 
 internal class HighwayContext(
@@ -100,8 +97,8 @@ internal class HighwayContext(
         var retried = false
         while (true) {
             val sessionInfo = ensureSession()
-            try {
-                withTimeout(timeout.milliseconds) {
+            val completed = try {
+                withTimeoutOrNull(timeout.milliseconds) {
                     val session = HttpSession(
                         client = client,
                         logger = logger,
@@ -117,12 +114,8 @@ internal class HighwayContext(
                         onProgress = onProgress,
                     )
                     session.upload()
+                    true
                 }
-                return
-            } catch (e: TimeoutCancellationException) {
-                if (e.coroutine !== coroutineContext[Job]) throw e
-                invalidateSession(sessionInfo)
-                throw Exception("Highway upload timed out (${timeout / 1000}s)")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -130,7 +123,15 @@ internal class HighwayContext(
                 if (retried) throw e
                 retried = true
                 logger.w { "Highway upload failed, refreshing session and retrying: ${e.message}" }
+                continue
             }
+            if (completed == null) {
+                // withTimeoutOrNull 超时返回 null：失效会话缓存并转成普通异常，
+                // 避免超时以 CancellationException 形式被上层当作取消静默吞掉。
+                invalidateSession(sessionInfo)
+                throw Exception("Highway upload timed out (${timeout / 1000}s)")
+            }
+            return
         }
     }
 

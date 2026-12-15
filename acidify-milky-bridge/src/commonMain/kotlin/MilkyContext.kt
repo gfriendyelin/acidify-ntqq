@@ -27,6 +27,7 @@ public open class MilkyContext(
     public val reportSelfMessage: Boolean,
     public val uriResolver: suspend (uri: String) -> MediaSource,
     public val codec: Codec,
+    public val httpHost: String = "127.0.0.1",
 ) : CoroutineScope by application {
     public val bot: Bot<*>
         get() = _bot
@@ -41,7 +42,12 @@ public open class MilkyContext(
         public val accessToken: String,
     )
 
-    public val eventFlow: MutableSharedFlow<Event> = MutableSharedFlow()
+    // 有界缓冲 + DROP_OLDEST：emit 不挂起，慢订阅者只丢自己的最旧事件，
+    // 不会拖垮中继或其他订阅者（SSE / Webhook 相互隔离）。
+    public val eventFlow: MutableSharedFlow<Event> = MutableSharedFlow(
+        extraBufferCapacity = 100,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
 
     private val droppedEventCount = atomic(0L)
 

@@ -8,8 +8,8 @@ import io.ktor.server.routing.*
 /**
  * 统一的 HTTP 鉴权：
  * - 配置了 accessToken 时，校验 `Authorization: Bearer <token>`（常数时间比较）；
- * - 未配置 accessToken 时，仅放行同源请求（拒绝浏览器跨域调用），避免默认配置下
- *   任意网页跨域控制本机 Bot。
+ * - 未配置 accessToken 时，仅放行 Host 为本机地址的同源请求（拒绝浏览器跨域调用
+ *   与 DNS rebinding），避免默认配置下任意网页控制本机 Bot。
  */
 context(ctx: MilkyContext)
 public fun Route.configureHttpAuth() {
@@ -23,8 +23,8 @@ public fun Route.configureHttpAuth() {
                     call.respond(HttpStatusCode.Unauthorized)
                     finish()
                 }
-            } else if (!isSameOriginRequest(call)) {
-                logger.i { "${call.request.local.remoteAddress} 跨域请求被拒绝（未配置 accessToken，仅允许同源访问）" }
+            } else if (!isLocalHostRequest(call) || !isSameOriginRequest(call)) {
+                logger.i { "${call.request.local.remoteAddress} 非本机或跨域请求被拒绝（未配置 accessToken，仅允许本机同源访问）" }
                 call.respond(HttpStatusCode.Forbidden)
                 finish()
             }
@@ -63,6 +63,41 @@ private fun isSameOriginRequest(call: ApplicationCall): Boolean {
         originUrl.protocol.defaultPort,
     ) ?: return false
     return requestAuthority == originAuthority
+}
+
+context(ctx: MilkyContext)
+private fun isLocalHostRequest(call: ApplicationCall): Boolean {
+    // Origin 与 Host 都可被攻击者控制（DNS rebinding：恶意域名解析到 127.0.0.1 后
+    // 两者天然相等），因此空 token 时还要求 Host 的主机名确属本机白名单。
+    val hostHeader = call.request.headers[HttpHeaders.Host] ?: return false
+    val host = extractHostname(hostHeader)?.lowercase() ?: return false
+    val configuredHost = ctx.httpHost.lowercase()
+    if (configuredHost.isNotEmpty() && configuredHost != "0.0.0.0" && configuredHost != "::" &&
+        host == configuredHost
+    ) return true
+    if (host == "localhost" || host.endsWith(".localhost")) return true
+    if (host == "::1" || host == "0:0:0:0:0:0:0:1") return true
+    val parts = host.split(".")
+    return parts.size == 4 && parts[0] == "127" &&
+        parts.all { part -> part.toIntOrNull()?.let { it in 0..255 } == true }
+}
+
+private fun extractHostname(authority: String): String? {
+    if (authority.startsWith("[")) {
+        val end = authority.indexOf(']')
+        if (end < 0) return null
+        val rest = authority.substring(end + 1)
+        if (rest.isNotEmpty() &&
+            (!rest.startsWith(":") || rest.substring(1).toIntOrNull() == null)
+        ) return null
+        return authority.substring(1, end).takeIf { it.isNotEmpty() }
+    }
+    val idx = authority.lastIndexOf(':')
+    if (idx >= 0) {
+        if (authority.substring(idx + 1).toIntOrNull() == null) return null
+        return authority.substring(0, idx).takeIf { it.isNotEmpty() }
+    }
+    return authority.takeIf { it.isNotEmpty() }
 }
 
 private fun normalizeAuthority(authority: String, defaultPort: Int): String? {

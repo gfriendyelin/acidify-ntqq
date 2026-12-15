@@ -115,6 +115,7 @@ object YogurtApp {
                 implVersion = "0.2.0",
                 protocolOs = config.protocol.os,
                 httpAccessToken = config.milky.http.accessToken,
+                httpHost = config.milky.http.host,
                 webhookEndpoints = config.milky.webhook.endpoints.map { endpoint ->
                     MilkyContext.WebhookEndpoint(endpoint.url, endpoint.accessToken)
                 },

@@ -65,7 +65,11 @@ public class Bot<out A : AuthApi>(
             logger.w { "事件缓冲已满，丢弃最旧事件 ${event::class.simpleName}（累计丢弃 $total）" }
         },
     )
-    private val eventsMut = MutableSharedFlow<BotEvent>()
+    // 有界缓冲 + DROP_OLDEST：emit 不挂起，慢订阅者只丢自己的最旧事件，互不拖累。
+    private val eventsMut = MutableSharedFlow<BotEvent>(
+        extraBufferCapacity = 100,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     public val events: SharedFlow<BotEvent> = eventsMut.asSharedFlow()
 
     private val eventEnricher = EventEnricher(this)
