@@ -6,12 +6,17 @@ import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.io.IOException
 import kotlinx.serialization.json.Json
 import org.ntqqrev.acidify.api.*
 import org.ntqqrev.acidify.event.ProtocolEvent
@@ -34,6 +39,7 @@ import org.ntqqrev.acidify.model.*
 import org.ntqqrev.acidify.spi.AndroidSignProvider
 import org.ntqqrev.acidify.spi.SecurityChannelTransport
 import org.ntqqrev.acidify.spi.SignProvider
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
@@ -239,13 +245,14 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
         timeoutMillis: Long = 10_000L,
     ): SsoResponse {
         val sequence = transport.nextSequence()
-        val secureInfo = signPacket(cmd, sequence, payload)
+        val deadline = TimeSource.Monotonic.markNow() + timeoutMillis.milliseconds
+        val secureInfo = signPacket(cmd, sequence, payload, deadline)
         return transport.sendPacket(
             command = cmd,
             payload = payload,
             sequence = sequence,
             ssoReservedMsgType = 0,
-            timeoutMillis = timeoutMillis,
+            timeoutMillis = (deadline - TimeSource.Monotonic.markNow()).inWholeMilliseconds,
             ssoSecureInfo = secureInfo,
         )
     }
@@ -258,13 +265,14 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
     ): R {
         val sequence = transport.nextSequence()
         val body = service.build(serviceContext, payload)
-        val secureInfo = signPacket(service.cmd, sequence, body)
+        val deadline = TimeSource.Monotonic.markNow() + timeoutMillis.milliseconds
+        val secureInfo = signPacket(service.cmd, sequence, body, deadline)
         val response = transport.sendPacket(
             command = service.cmd,
             payload = body,
             sequence = sequence,
             ssoReservedMsgType = service.ssoReservedMsgTypeOverride ?: driver.defaultSsoReservedMsgType,
-            timeoutMillis = timeoutMillis,
+            timeoutMillis = (deadline - TimeSource.Monotonic.markNow()).inWholeMilliseconds,
             requestType = service.ssoRequestType,
             encryptType = service.ssoEncryptType,
             ssoSecureInfo = secureInfo,
@@ -371,19 +379,32 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
         transport.stopHeartbeat()
     }
 
-    private suspend fun signPacket(cmd: String, sequence: Int, body: ByteArray): SsoSecureInfo? = try {
-        driver.sign(cmd, sequence, body)?.let {
-            SsoSecureInfo(sign = it.sign, token = it.token, extra = it.extra)
+    private suspend fun signPacket(
+        cmd: String,
+        sequence: Int,
+        body: ByteArray,
+        deadline: TimeSource.Monotonic.ValueTimeMark,
+    ): SsoSecureInfo? = try {
+        // 签名与发送共享同一超时预算，签名 HTTP 慢不再游离于 timeoutMillis 之外。
+        withTimeout(deadline - TimeSource.Monotonic.markNow()) {
+            try {
+                driver.sign(cmd, sequence, body)?.let {
+                    SsoSecureInfo(sign = it.sign, token = it.token, extra = it.extra)
+                }
+            } catch (e: UrlSignException) {
+                if (cmd in criticalSignCommands) throw e
+                logger.w { "Failed to sign $cmd: ${e.message}" }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.w(e) { "Unexpected error while signing $cmd" }
+                null
+            }
         }
-    } catch (e: UrlSignException) {
-        if (cmd in criticalSignCommands) throw e
-        logger.w { "Failed to sign $cmd: ${e.message}" }
-        null
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        logger.w(e) { "Unexpected error while signing $cmd" }
-        null
+    } catch (e: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        throw IOException("Signing timed out for $cmd", e)
     }
 
     @OptIn(UnsafeAcidifyApi::class)
@@ -471,13 +492,14 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
                 timeoutMillis: Long,
             ): SsoResponse {
                 val sequence = transport.nextSequence()
-                val secureInfo = signPacket(cmd, sequence, payload)
+                val deadline = TimeSource.Monotonic.markNow() + timeoutMillis.milliseconds
+                val secureInfo = signPacket(cmd, sequence, payload, deadline)
                 return transport.sendPacket(
                     command = cmd,
                     payload = payload,
                     sequence = sequence,
                     ssoReservedMsgType = driver.defaultSsoReservedMsgType,
-                    timeoutMillis = timeoutMillis,
+                    timeoutMillis = (deadline - TimeSource.Monotonic.markNow()).inWholeMilliseconds,
                     requestType = if (authenticated) RequestType.D2Auth else RequestType.Simple,
                     encryptType = if (authenticated) EncryptType.WithD2Key else EncryptType.WithEmptyKey,
                     ssoSecureInfo = secureInfo,

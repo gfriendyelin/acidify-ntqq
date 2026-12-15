@@ -52,6 +52,11 @@ internal class PacketTransport(
     private val sequence = atomic(Random.nextInt(0x10000, 0x20000))
     private val activeSession = atomic<ActiveSession?>(null)
 
+    // Send-time d2Key snapshots so responses encrypted with a pre-rotation key
+    // can still be decoded after the session key is hot-swapped.
+    private val lastSendKey = atomic<ByteArray?>(null)
+    private val previousSendKey = atomic<ByteArray?>(null)
+
     val isConnected: Boolean
         get() = activeSession.value?.isDisconnected == false
 
@@ -158,8 +163,15 @@ internal class PacketTransport(
         disconnectOnTimeout: Boolean = false,
     ): SsoResponse {
         val session = activeSession.value ?: throw IOException("Transport is not connected")
+        val parameters = packetParameters(authenticating)
+        val sendKey = parameters.d2Key
+        val lastKey = lastSendKey.value
+        if (lastKey != null && !lastKey.contentEquals(sendKey)) {
+            previousSendKey.value = lastKey
+        }
+        lastSendKey.value = sendKey
         val packet = SsoCodec.encode(
-            parameters = packetParameters(authenticating),
+            parameters = parameters,
             request = PacketRequest(
                 command = command,
                 sequence = sequence,
@@ -216,7 +228,7 @@ internal class PacketTransport(
         try {
             while (currentCoroutineContext().isActive) {
                 val frame = session.readFrame()
-                val sso = SsoCodec.decode(frame, driver.session.d2Key)
+                val sso = decodeFrame(frame)
                 logger.v { "[seq=${sso.sequence}] <- ${sso.command} (code=${sso.retCode})" }
                 if (session.pending.complete(sso)) {
                     onResponse(sso)
@@ -243,6 +255,25 @@ internal class PacketTransport(
                     teardownSession(session, disconnectReason, disconnectCause, fromReader = true)
                 }
             }
+        }
+    }
+
+    private fun decodeFrame(frame: ByteArray): SsoResponse {
+        val liveKey = driver.session.d2Key
+        try {
+            return SsoCodec.decode(frame, liveKey)
+        } catch (e: Exception) {
+            // A d2Key rotation may leave in-flight responses encrypted with an
+            // older key; retry recent send-time keys before failing the loop.
+            for (key in listOfNotNull(lastSendKey.value, previousSendKey.value)) {
+                if (key.contentEquals(liveKey)) continue
+                try {
+                    return SsoCodec.decode(frame, key)
+                } catch (_: Exception) {
+                    // Try the next candidate key.
+                }
+            }
+            throw e
         }
     }
 
