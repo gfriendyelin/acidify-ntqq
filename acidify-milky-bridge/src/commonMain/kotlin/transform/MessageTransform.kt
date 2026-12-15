@@ -250,7 +250,7 @@ internal suspend fun MilkyContext.transformOutgoingSegment(
         is OutgoingSegment.Face -> BotOutgoingSegment.Face(
             faceId = segment.data.faceId.toIntOrNull()
                 ?: throw MilkyApiException(-400, "Invalid faceId: ${segment.data.faceId}"),
-            isLarge = false,
+            isLarge = segment.data.isLarge,
         )
 
         is OutgoingSegment.Reply -> BotOutgoingSegment.Reply(
