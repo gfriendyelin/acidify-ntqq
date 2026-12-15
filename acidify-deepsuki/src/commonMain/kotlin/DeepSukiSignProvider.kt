@@ -114,6 +114,8 @@ public class DeepSukiSignProvider(
     private var transport: SecurityChannelTransport? = null
     private var scope: CoroutineScope? = null
     private var logger: Logger? = null
+    // 终态标志：close() 后拒绝新的 sign()，由 stateMutex 保护
+    private var closed = false
 
     private var generation: Long = 0L
     private var channelSupported: Boolean = true
@@ -134,9 +136,13 @@ public class DeepSukiSignProvider(
         this.transport = transport
         this.scope = scope
         this.logger = transport.createLogger("DeepSukiQSign")
+        this.closed = false
     }
 
     public override suspend fun sign(request: SignRequest): SignResult? {
+        stateMutex.withLock {
+            check(!closed) { "DeepSukiSignProvider already closed" }
+        }
         if (request.cmd !in deepSukiCommandWhitelist) {
             return null
         }
@@ -366,6 +372,8 @@ public class DeepSukiSignProvider(
 
     public override suspend fun close() {
         val (t, jobs) = stateMutex.withLock {
+            if (closed) return
+            closed = true
             generation++
             pollJob?.cancel()
             pollJob = null
