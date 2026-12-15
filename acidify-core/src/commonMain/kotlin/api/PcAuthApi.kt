@@ -196,7 +196,7 @@ public class PcAuthApi internal constructor(
     }
 
     /** 扫码登录等用户主动上线：RegisterProxy.SsoInfoSync 按 userTriggered=true 注册。 */
-    override suspend fun online() = online(userTriggered = true)
+    override suspend fun online(): Unit = online(userTriggered = true)
 
     /**
      * PC 上线注册（对齐 DeepSukiQQNT）。

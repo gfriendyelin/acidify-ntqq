@@ -23,10 +23,14 @@ internal fun String.escapeHttp(entities: Map<String, String> = builtinHttpEntiti
 }
 
 private fun codePointToString(codePoint: Int): String? =
-    if (codePoint in 0..0x10FFFF && codePoint !in 0xD800..0xDFFF) {
-        Char.toChars(codePoint).concatToString()
-    } else {
+    if (codePoint !in 0..0x10FFFF || codePoint in 0xD800..0xDFFF) {
         null
+    } else if (codePoint <= 0xFFFF) {
+        codePoint.toChar().toString()
+    } else {
+        // 非 BMP 码点手工构造代理对，避免使用 ExperimentalNativeApi 的 Char.toChars
+        val v = codePoint - 0x10000
+        charArrayOf((0xD800 + (v shr 10)).toChar(), (0xDC00 + (v and 0x3FF)).toChar()).concatToString()
     }
 
 internal fun String.unescapeHttp(entities: Map<String, String> = builtinHttpEntities): String {
