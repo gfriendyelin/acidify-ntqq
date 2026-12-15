@@ -21,12 +21,10 @@ public fun Route.configureHttpAuth() {
                 if (!constantTimeEquals(provided, "Bearer ${ctx.httpAccessToken}")) {
                     logger.i { "${call.request.local.remoteAddress} 未携带正确的 access token，拒绝访问" }
                     call.respond(HttpStatusCode.Unauthorized)
-                    finish()
                 }
             } else if (!isLocalHostRequest(call) || !isSameOriginRequest(call)) {
                 logger.i { "${call.request.local.remoteAddress} 非本机或跨域请求被拒绝（未配置 accessToken，仅允许本机同源访问）" }
                 call.respond(HttpStatusCode.Forbidden)
-                finish()
             }
         }
     })
