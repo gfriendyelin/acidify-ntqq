@@ -2,6 +2,7 @@ package org.ntqqrev.acidify.bot
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import org.ntqqrev.acidify.ConnectionState
 import org.ntqqrev.acidify.api.PasswordLoginStep
 import org.ntqqrev.acidify.api.QrCodePollResult
 import org.ntqqrev.acidify.api.QrCodeSession
@@ -21,6 +22,7 @@ public suspend fun PcBot.login(
     expectedUin: Long? = null,
     onQrCode: suspend (QrCodeSession) -> Unit = {},
     onQrCodeState: suspend (status: QrCodeStatus, scannedUin: Long?) -> Unit = { _, _ -> },
+    autoRenew: Boolean = true,
 ) {
     require(queryIntervalMillis >= 1_000L) { "queryIntervalMillis must be >= 1000" }
     val session = client.session as PcSessionStore
@@ -36,20 +38,23 @@ public suspend fun PcBot.login(
 
     if (session.a2.isNotEmpty()) {
         try {
-            client.auth.online()
+            client.auth.registerOnline(userTriggered = false)
             onOnlineCompleted()
             return
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // Fall through to EasyLogin renewal.
+            // Fall through to EasyLogin renewal if enabled.
         }
     }
 
-    if (session.encryptedA1.isNotEmpty()) {
+    if (autoRenew && session.encryptedA1.isNotEmpty()) {
+        if (client.connectionState.value is ConnectionState.Disconnected) {
+            client.connect()
+        }
         when (val renewal = client.auth.renewTickets()) {
             is TicketRenewalResult.Success -> {
-                client.auth.online()
+                client.auth.registerOnline(userTriggered = false)
                 onOnlineCompleted()
                 return
             }
@@ -66,6 +71,8 @@ public suspend fun PcBot.login(
     }
 
     session.clearCredentials()
+    session.uin = 0L
+    session.uid = ""
     qrCodeLogin(queryIntervalMillis, expectedUin, null, onQrCode, onQrCodeState)
 }
 

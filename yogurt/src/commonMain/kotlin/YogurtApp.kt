@@ -68,8 +68,7 @@ object YogurtApp {
             if (
                 !config.security.skipOnLaunchListenAddressCheck &&
                 config.milky.http.host == "0.0.0.0" &&
-                config.milky.http.accessToken.isEmpty() &&
-                !isDockerEnv
+                config.milky.http.accessToken.isEmpty()
             ) {
                 t.println(
                     TextColors.brightYellow(
@@ -94,14 +93,16 @@ object YogurtApp {
                 contentConverter = KotlinxWebsocketSerializationConverter(milkyJsonModule)
             }
             install(SSE)
-            install(CORS) {
-                if (config.milky.http.corsOrigins.isEmpty()) {
-                    anyHost()
-                } else {
-                    config.milky.http.corsOrigins.forEach { allowHost(it) }
+            if (config.milky.http.corsOrigins.isNotEmpty()) {
+                install(CORS) {
+                    if ("*" in config.milky.http.corsOrigins) {
+                        anyHost()
+                    } else {
+                        config.milky.http.corsOrigins.forEach { allowHost(it) }
+                    }
+                    allowHeader(HttpHeaders.ContentType)
+                    allowHeader(HttpHeaders.Authorization)
                 }
-                allowHeader(HttpHeaders.ContentType)
-                allowHeader(HttpHeaders.Authorization)
             }
 
             val ctx = MilkyContext(

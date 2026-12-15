@@ -126,6 +126,11 @@ public class PcAuthApi internal constructor(
         if (pcSession.encryptedA1.isEmpty()) {
             return TicketRenewalResult.Rejected(-1, "MissingA1", "No A1 credential available for renewal")
         }
+        // 清理已失效的 A2/D2 票据，防止续期握手期间误用过期 D2Key 加密安全通道包
+        pcSession.a2 = ByteArray(0)
+        pcSession.d2 = ByteArray(0)
+        pcSession.d2Key = ByteArray(16)
+
         val keyExchange = client.callService(KeyExchange, authenticating = true)
         pcSession.keySig = keyExchange.sessionTicket
         pcSession.exchangeKey = keyExchange.sessionKey
@@ -156,16 +161,25 @@ public class PcAuthApi internal constructor(
         }
     }
 
+    /** 扫码登录等用户主动上线：RegisterProxy.SsoInfoSync 按 userTriggered=true 注册。 */
     override suspend fun online() {
+        registerOnline(userTriggered = true)
+    }
+
+    /**
+     * PC 上线注册（对齐 DeepSukiQQNT）。
+     * 扫码上线传 true；已保存票据恢复 / 断线重连传 false。
+     */
+    public suspend fun registerOnline(userTriggered: Boolean) {
         client.driver.securityChannel?.beforeOnline()
-        client.callService(Online)
+        client.callService(PcOnline(userTriggered = userTriggered))
         client.markOnline()
     }
 
     override suspend fun offline() {
         try {
             client.stopHeartbeat()
-            client.callService(Offline)
+            client.callService(Offline, Offline.Req(userTrigger = true))
         } finally {
             withContext(NonCancellable) {
                 client.markOffline()

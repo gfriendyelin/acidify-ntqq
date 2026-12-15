@@ -81,6 +81,12 @@ internal data class ChannelBatch(
     val requests: List<QSignChannelRequest>,
 )
 
+internal data class ChannelCompleteResult(
+    val supported: Boolean,
+    val unknownReqId: Boolean,
+    val requests: List<QSignChannelRequest>,
+)
+
 internal class DeepSukiQSignApi(
     rawUrl: String,
     private val client: HttpClient,
@@ -126,17 +132,33 @@ internal class DeepSukiQSignApi(
         cmdOrError: String,
         dataHex: String,
         waitMs: Int,
-    ): ChannelBatch = postChannel(
-        path = "/channel/complete",
-        body = QSignChannelCompleteBody(
-            machineId = machineId,
-            id = requestId,
-            ok = ok,
-            cmd = cmdOrError,
-            data = dataHex,
-            waitMs = waitMs.coerceIn(0, 200),
-        ),
-    )
+    ): ChannelCompleteResult {
+        val resp = client.post("$baseUrl/channel/complete") {
+            contentType(ContentType.Application.Json)
+            setBody(
+                QSignChannelCompleteBody(
+                    machineId = machineId,
+                    id = requestId,
+                    ok = ok,
+                    cmd = cmdOrError,
+                    data = dataHex,
+                    waitMs = waitMs.coerceIn(0, 200),
+                ),
+            )
+        }
+        if (resp.status == HttpStatusCode.NotFound || resp.status == HttpStatusCode.MethodNotAllowed) {
+            return ChannelCompleteResult(supported = false, unknownReqId = false, requests = emptyList())
+        }
+        if (resp.status != HttpStatusCode.OK) {
+            val detail = resp.bodyAsText().take(200)
+            if (detail.contains("unknown req_id", ignoreCase = true)) {
+                return ChannelCompleteResult(supported = true, unknownReqId = true, requests = emptyList())
+            }
+            throw UrlSignException("channel HTTP ${resp.status.value}: $detail", resp.status.value)
+        }
+        val parsed = resp.body<QSignChannelResponse>()
+        return ChannelCompleteResult(supported = true, unknownReqId = false, requests = parsed.requests)
+    }
 
     suspend fun poll(machineId: String, waitMs: Int = 0): ChannelBatch = postChannel(
         path = "/channel/poll",
@@ -166,7 +188,8 @@ internal class DeepSukiQSignApi(
             return ChannelBatch(supported = false, requests = emptyList())
         }
         if (resp.status != HttpStatusCode.OK) {
-            throw UrlSignException("channel HTTP ${resp.status.value}: ${resp.bodyAsText()}", resp.status.value)
+            val detail = resp.bodyAsText().take(200)
+            throw UrlSignException("channel HTTP ${resp.status.value}: $detail", resp.status.value)
         }
         val parsed = resp.body<QSignChannelResponse>()
         return ChannelBatch(supported = true, requests = parsed.requests)

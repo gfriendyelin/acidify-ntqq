@@ -44,6 +44,7 @@ concurrency:
 jobs:
   prepare:
     name: Prepare release metadata
+    if: github.repository == 'LagrangeDev/acidify'
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -4,7 +4,7 @@ ENV TZ=Asia/Shanghai \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates libcurl4 libstdc++6 zlib1g tzdata \
+        ca-certificates libcurl4 libstdc++6 zlib1g tzdata tini \
     && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
@@ -17,4 +17,4 @@ RUN chmod 755 /app/yogurt \
 
 EXPOSE 3000
 
-ENTRYPOINT ["/app/yogurt"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/app/yogurt"]

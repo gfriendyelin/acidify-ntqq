@@ -1,6 +1,7 @@
 package org.ntqqrev.yogurt.util
 
 import io.ktor.client.*
+import io.ktor.client.plugins.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
@@ -16,15 +17,57 @@ import kotlinx.io.files.SystemTemporaryDirectory
 import org.ntqqrev.acidify.spi.MediaSource
 import org.ntqqrev.acidify.spi.MediaSource.Companion.toMediaSource
 import org.ntqqrev.ktfs.withFs
+import org.ntqqrev.yogurt.Paths
+import org.ntqqrev.yogurt.YogurtApp
 import kotlin.io.encoding.Base64
 import kotlin.random.Random
 
-private val httpClient = HttpClient()
+private val httpClient = HttpClient {
+    install(HttpTimeout) {
+        connectTimeoutMillis = 10_000L
+        requestTimeoutMillis = 60_000L
+        socketTimeoutMillis = 30_000L
+    }
+}
+
+private fun normalizeLexicalPath(raw: String): String {
+    val unified = raw.replace('\\', '/')
+    val hasLeadingSlash = unified.startsWith("/")
+    val stack = ArrayDeque<String>()
+    for (part in unified.split('/')) {
+        when (part) {
+            "", "." -> {}
+            ".." -> if (stack.isNotEmpty() && stack.last() != "..") stack.removeLast()
+            else -> stack.addLast(part)
+        }
+    }
+    return (if (hasLeadingSlash) "/" else "") + stack.joinToString("/")
+}
 
 suspend fun resolveUri(uri: String): MediaSource = withContext(Dispatchers.IO) {
     when {
         uri.startsWith("file://") -> withFs {
+            val security = YogurtApp.config.security
+            require(security.allowLocalFileUri) {
+                "Local file:// URI access is disabled by security.allowLocalFileUri"
+            }
             val filePath = Path(normalizeFileUriPath(uri.removePrefix("file://").decodeURLPart()))
+            val normalizedTarget = normalizeLexicalPath(filePath.absolute.toString())
+            val protectedFiles = setOf(
+                normalizeLexicalPath(Paths.config.absolute.toString()),
+                normalizeLexicalPath(Paths.pcSessionStore.absolute.toString()),
+                normalizeLexicalPath(Paths.androidSessionStore.absolute.toString()),
+            )
+            require(normalizedTarget !in protectedFiles) {
+                "Access to Yogurt configuration or session store files is forbidden"
+            }
+            if (security.allowedLocalFileDirs.isNotEmpty()) {
+                val allowed = security.allowedLocalFileDirs.any { dir ->
+                    val base = normalizeLexicalPath(Path(dir).absolute.toString()).trimEnd('/')
+                    normalizedTarget == base || normalizedTarget.startsWith("$base/")
+                }
+                require(allowed) { "File path is outside security.allowedLocalFileDirs" }
+            }
             if (!filePath.exists) {
                 throw IOException("File not found: $filePath")
             }

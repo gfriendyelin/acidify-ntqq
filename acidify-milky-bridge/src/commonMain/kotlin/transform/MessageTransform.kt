@@ -9,6 +9,7 @@ import kotlinx.coroutines.ensureActive
 import org.ntqqrev.acidify.milky.ImageInfo
 import org.ntqqrev.acidify.milky.MediaSourceScope
 import org.ntqqrev.acidify.milky.MilkyContext
+import org.ntqqrev.acidify.milky.api.MilkyApiException
 import org.ntqqrev.acidify.milky.tracked
 import org.ntqqrev.acidify.model.message.ImageFormat
 import org.ntqqrev.acidify.model.message.ImageSubType
@@ -234,8 +235,9 @@ internal suspend fun MilkyContext.transformOutgoingSegment(
         }
 
         is OutgoingSegment.Face -> BotOutgoingSegment.Face(
-            faceId = segment.data.faceId.toInt(),
-            isLarge = false,
+            faceId = segment.data.faceId.toIntOrNull()
+                ?: throw MilkyApiException(-400, "Invalid face_id: ${segment.data.faceId}"),
+            isLarge = segment.data.isLarge,
         )
 
         is OutgoingSegment.Reply -> BotOutgoingSegment.Reply(

@@ -84,8 +84,10 @@ public class ReconnectSupervisor internal constructor(
         if (shutdownRequested.value) return
 
         val policy = bot.botConfig.reconnectPolicy
-        if (!wasOnline.value || !policy.enabled) {
-            bot.emitEvent(BotEvent.Offline(event.reason, event.cause))
+        if (!event.reconnectable || !wasOnline.value || !policy.enabled) {
+            wasOnline.value = false
+            reconnectJob.getAndSet(null)?.cancel()
+            bot.emitEvent(BotEvent.Offline(event.reason, event.cause, event.kickInfo))
             return
         }
 
@@ -176,12 +178,12 @@ public class ReconnectSupervisor internal constructor(
         val session = client.session as PcSessionStore
         if (session.a2.isNotEmpty()) {
             try {
-                auth.online()
+                auth.registerOnline(userTriggered = false)
                 return ReconnectOutcome.Success
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (session.encryptedA1.isEmpty()) {
+                if (session.encryptedA1.isEmpty() || client.connectionState.value is ConnectionState.Disconnected) {
                     return ReconnectOutcome.TransientFailure(
                         reason = e.message ?: "PC online failed",
                         cause = e,
@@ -196,7 +198,7 @@ public class ReconnectSupervisor internal constructor(
 
         return when (val renewal = auth.renewTickets()) {
             is TicketRenewalResult.Success -> {
-                auth.online()
+                auth.registerOnline(userTriggered = false)
                 ReconnectOutcome.Success
             }
 
@@ -205,8 +207,9 @@ public class ReconnectSupervisor internal constructor(
             }
 
             is TicketRenewalResult.Rejected -> {
+                // 明确提示需要重新扫码登录，保留 encryptedA1 便于下次手动重试
                 ReconnectOutcome.PermanentFailure(
-                    "Ticket renewal rejected (${renewal.code}): ${renewal.title} - ${renewal.message}",
+                    "需要重新扫码登录：票据续期被拒绝 (${renewal.code}): ${renewal.title} - ${renewal.message}",
                 )
             }
         }

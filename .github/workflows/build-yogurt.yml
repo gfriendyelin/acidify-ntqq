@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   build-native:
-    if: contains(github.event.head_commit.message, '[skip yogurt]') == false
+    if: github.repository == 'LagrangeDev/acidify' && contains(github.event.head_commit.message, '[skip yogurt]') == false
     runs-on: ${{ matrix.runs-on }}
 
     strategy:
@@ -85,7 +85,7 @@ jobs:
           path: yogurt/build/bin/${{ matrix.target }}/releaseExecutable/**
 
   build-jvm:
-    if: contains(github.event.head_commit.message, '[skip yogurt]') == false
+    if: github.repository == 'LagrangeDev/acidify' && contains(github.event.head_commit.message, '[skip yogurt]') == false
     runs-on: ubuntu-latest
     env:
       GITHUB_ACTIONS_BUILD_TARGET: jvm

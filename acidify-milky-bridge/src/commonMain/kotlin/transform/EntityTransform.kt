@@ -174,9 +174,8 @@ internal fun String.toEventType(): Int = when (this) {
 }
 
 internal fun Int.toMilkyReactionType(): String = when (this) {
-    1 -> "face"
     2 -> "emoji"
-    else -> throw IllegalArgumentException("Unknown reaction type: $this")
+    else -> "face"
 }
 
 internal fun String.toIntReactionType(): Int = when (this) {

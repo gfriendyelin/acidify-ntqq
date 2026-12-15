@@ -16,4 +16,15 @@ internal class RegisterInfo(
     @ProtoNumber(9) val regType: Int? = null,
     @ProtoNumber(10) val businessInfo: OnlineBusinessInfo = OnlineBusinessInfo(),
     @ProtoNumber(11) val batteryStatus: Int? = null,
+    @ProtoNumber(12) val field12: Int? = null,
+    @ProtoNumber(14) val silenceStatus: RegisterSilenceStatus? = null,
+    @ProtoNumber(16) val scene: Int? = null,
+    @ProtoNumber(17) val inBackgroundTime: Int? = null,
+    @ProtoNumber(18) val isChatOnFocus: Int? = null,
+)
+
+@Serializable
+internal class RegisterSilenceStatus(
+    @ProtoNumber(1) val silenceStatus: Int = 0,
+    @ProtoNumber(2) val silenceFlag: Int = 0,
 )
