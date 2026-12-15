@@ -4,6 +4,7 @@ import io.ktor.server.engine.*
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.staticCFunction
 import platform.posix.SIGINT
+import platform.posix.SIGTERM
 import platform.posix._exit
 import platform.posix.signal
 import kotlin.concurrent.Volatile
@@ -15,12 +16,12 @@ private var sigintReceived = false
 
 @OptIn(ExperimentalForeignApi::class)
 actual fun EmbeddedServer<*, *>.onSigint(hook: () -> Unit) {
-    signal(
-        SIGINT,
-        staticCFunction { _ ->
-            sigintReceived = true
-        },
-    )
+    // docker stop / 编排系统默认发送 SIGTERM，与 SIGINT 走同一置位流程触发优雅停机。
+    val handler = staticCFunction<Int, Unit> { _ ->
+        sigintReceived = true
+    }
+    signal(SIGINT, handler)
+    signal(SIGTERM, handler)
 }
 
 actual fun shutdownRequested(): Boolean = sigintReceived
