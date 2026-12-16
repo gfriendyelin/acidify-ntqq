@@ -229,10 +229,17 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
         }
     }
 
-    public suspend fun disconnect(reason: String = "Disconnected by client") {
+    /**
+     * 主动断开连接。
+     *
+     * @param emitEvent 是否发出 [ProtocolEvent.Disconnected] 事件。用户主动下线保持默认 true；
+     * 重连等内部清理流程传 false，避免内部断开被事件消费方当成用户主动下线。
+     */
+    public suspend fun disconnect(reason: String = "Disconnected by client", emitEvent: Boolean = true) {
         connectionStateMut.value = ConnectionState.Closing
+        if (emitEvent) manualOffline.value = true
         stopHeartbeat()
-        transport.disconnect(reason = reason, reconnectable = false)
+        transport.disconnect(reason = reason, reconnectable = false, emitEvent = emitEvent)
         connectionStateMut.value = ConnectionState.Disconnected
     }
 

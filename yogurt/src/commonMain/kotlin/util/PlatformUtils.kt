@@ -32,7 +32,8 @@ expect fun getEnvValue(name: String): String?
 
 expect fun restrictFilePermissions(path: Path)
 
-expect fun resolveHostAddresses(host: String): List<String>
+/** 解析主机名的全部地址。返回 null 表示解析失败/不可用（调用方应 fail-closed 拒绝请求）。 */
+expect fun resolveHostAddresses(host: String): List<String>?
 
 inline fun <R> withCommandTempFile(
     block: (stdout: Path, stderr: Path) -> R,
@@ -63,4 +64,3 @@ fun buildPosixRedirectedCommand(
 
 private fun quotePosixArgument(argument: String): String =
     "'" + argument.replace("'", "'\"'\"'") + "'"
-

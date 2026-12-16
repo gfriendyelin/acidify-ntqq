@@ -145,7 +145,12 @@ private fun validateMediaTargetUrl(url: Url, allowPrivate: Boolean) {
                 "安全策略拒绝下载内网/本机媒体地址: $rawHost（如需允许可在 config.json 设置 security.allowPrivateNetworkMediaUrls = true）",
             )
         }
-        for (resolvedIp in resolveHostAddresses(rawHost)) {
+        // fail-closed：解析失败或无结果一律拒绝，避免空桩/故障时绕过内网检查
+        val resolvedIps = resolveHostAddresses(rawHost)
+        if (resolvedIps.isNullOrEmpty()) {
+            throw IOException("无法解析域名 $rawHost，按安全策略拒绝请求（fail-closed）")
+        }
+        for (resolvedIp in resolvedIps) {
             val cleanIp = resolvedIp.trim().removeSurrounding("[", "]").substringBefore('%').lowercase()
             if (isDisallowedHostOrIp(cleanIp)) {
                 throw IOException("域名 $rawHost 解析到受限内网/本机地址 $cleanIp，已拒绝请求")
@@ -178,26 +183,29 @@ private fun isDisallowedHostOrIp(host: String): Boolean {
 }
 
 private fun parseIpv4ToUInt(host: String): UInt? {
-    if (host.all { it.isDigit() }) {
-        return host.toULongOrNull()?.takeIf { it <= 0xFFFF_FFFFuL }?.toUInt()
-    }
-    if (host.startsWith("0x")) {
-        return host.drop(2).toULongOrNull(16)?.takeIf { it <= 0xFFFF_FFFFuL }?.toUInt()
-    }
+    // inet_aton 语义：支持 1~4 段（127.1 / 127.0.1 / 127.0.0.1），
+    // 每段可为十进制 / 0x 十六进制 / 前导 0 八进制；
+    // 前 n-1 段各占 1 字节，末段填满剩余字节。
     val parts = host.split('.')
-    if (parts.size != 4) return null
-    var acc = 0u
-    for (p in parts) {
-        if (p.isEmpty()) return null
-        val v = when {
-            p.startsWith("0x") -> p.drop(2).toUIntOrNull(16)
-            p.length > 1 && p.startsWith("0") && p.all { it in '0'..'7' } -> p.toUIntOrNull(8)
-            else -> p.toUIntOrNull(10)
+    if (parts.size !in 1..4 || parts.any { it.isEmpty() }) return null
+    val nums = parts.map { p ->
+        when {
+            p.startsWith("0x") || p.startsWith("0X") -> p.drop(2).toULongOrNull(16)
+            p.length > 1 && p.startsWith("0") -> p.drop(1).toULongOrNull(8)
+            else -> p.toULongOrNull(10)
         } ?: return null
-        if (v > 255u) return null
-        acc = (acc shl 8) or v
     }
-    return acc
+    for (i in 0 until nums.size - 1) {
+        if (nums[i] > 255uL) return null
+    }
+    val lastBits = 8 * (5 - nums.size)
+    if (nums.last() >= (1uL shl lastBits)) return null
+    var acc = 0uL
+    for (i in 0 until nums.size - 1) {
+        acc = (acc shl 8) or nums[i]
+    }
+    acc = (acc shl lastBits) or nums.last()
+    return acc.toUInt()
 }
 
 private fun isRestrictedIpv4(ip: UInt): Boolean {
@@ -217,28 +225,59 @@ private fun isRestrictedIpv4(ip: UInt): Boolean {
 }
 
 private fun isRestrictedIpv6(host: String): Boolean {
-    val normalized = host.lowercase()
-    if (normalized == "::" || normalized == "::1" || normalized == "0:0:0:0:0:0:0:1" || normalized == "0:0:0:0:0:0:0:0") {
-        return true
+    // 完整展开为 8 组后判断，覆盖 ::1 的各种写法（0::1、0:0::1 等）
+    // 与全展开 IPv4 映射/兼容地址；无法解析按受限处理（fail-closed）
+    val groups = expandIpv6Groups(host.lowercase()) ?: return true
+    if (groups.all { it == 0u }) return true // ::
+    if (groups.take(7).all { it == 0u } && groups[7] == 1u) return true // ::1
+    val embedded: UInt? = when {
+        // ::ffff:a.b.c.d（IPv4-mapped）
+        groups.take(5).all { it == 0u } && groups[5] == 0xFFFFu -> (groups[6] shl 16) or groups[7]
+        // ::a.b.c.d（IPv4-compatible，:: 与 ::1 已在上面排除）
+        groups.take(6).all { it == 0u } -> (groups[6] shl 16) or groups[7]
+        else -> null
     }
-    if (normalized.startsWith("::ffff:")) {
-        val tail = normalized.removePrefix("::ffff:")
-        parseIpv4ToUInt(tail)?.let { return isRestrictedIpv4(it) }
-        val hexParts = tail.split(':')
-        if (hexParts.size == 2) {
-            val hi = hexParts[0].toUIntOrNull(16)
-            val lo = hexParts[1].toUIntOrNull(16)
-            if (hi != null && lo != null && hi <= 0xFFFFu && lo <= 0xFFFFu) {
-                return isRestrictedIpv4((hi shl 16) or lo)
-            }
-        }
-    }
-    val firstGroup = normalized.substringBefore(':').ifEmpty { "0" }.toUIntOrNull(16) ?: return true
+    if (embedded != null) return isRestrictedIpv4(embedded)
+    val firstGroup = groups[0]
     // fc00::/7 (ULA), fe80::/10 (Link-Local), ff00::/8 (Multicast)
     if ((firstGroup and 0xFE00u) == 0xFC00u) return true
     if ((firstGroup and 0xFFC0u) == 0xFE80u) return true
     if ((firstGroup and 0xFF00u) == 0xFF00u) return true
     return false
+}
+
+/** 将任意合法 IPv6 文本展开为 8 个 16 位组；非法返回 null。支持 :: 压缩与内嵌 IPv4 尾部。 */
+private fun expandIpv6Groups(ip: String): List<UInt>? {
+    if (ip.isEmpty()) return null
+    val doubleColon = ip.indexOf("::")
+    if (doubleColon >= 0 && ip.indexOf("::", doubleColon + 1) >= 0) return null
+
+    fun parseSide(side: String): List<UInt>? {
+        if (side.isEmpty()) return emptyList()
+        val parts = side.split(':')
+        val out = mutableListOf<UInt>()
+        for ((i, p) in parts.withIndex()) {
+            if (p.isEmpty()) return null
+            if ('.' in p) {
+                if (i != parts.size - 1) return null
+                val v4 = parseIpv4ToUInt(p) ?: return null
+                out += listOf(v4 shr 16, v4 and 0xFFFFu)
+            } else {
+                val v = p.toUIntOrNull(16) ?: return null
+                if (v > 0xFFFFu) return null
+                out += v
+            }
+        }
+        return out
+    }
+
+    if (doubleColon >= 0) {
+        val left = parseSide(ip.substring(0, doubleColon)) ?: return null
+        val right = parseSide(ip.substring(doubleColon + 2)) ?: return null
+        if (left.size + right.size > 7) return null
+        return left + List(8 - left.size - right.size) { 0u } + right
+    }
+    return parseSide(ip)?.takeIf { it.size == 8 }
 }
 
 private fun isWithinDirectory(filePath: Path, allowedDir: Path): Boolean = withFs {
@@ -345,4 +384,3 @@ class TempFileMediaSource(
 
     override fun toString(): String = "TempFileMediaSource(path=$path)"
 }
-

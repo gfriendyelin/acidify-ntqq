@@ -29,10 +29,10 @@ actual fun restrictFilePermissions(path: Path) {
     }
 }
 
-actual fun resolveHostAddresses(host: String): List<String> =
+actual fun resolveHostAddresses(host: String): List<String>? =
     runCatching {
         InetAddress.getAllByName(host).mapNotNull { it.hostAddress }
-    }.getOrDefault(emptyList())
+    }.getOrNull()
 
 actual fun executeCommand(vararg args: String): CommandResult = withFs {
     withCommandTempFile { stdout, stderr ->
@@ -58,4 +58,3 @@ actual fun executeCommand(vararg args: String): CommandResult = withFs {
         }
     }
 }
-

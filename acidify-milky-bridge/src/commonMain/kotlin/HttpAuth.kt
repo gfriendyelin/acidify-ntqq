@@ -95,15 +95,59 @@ private fun isLoopbackSocketAddress(rawAddress: String): Boolean {
 }
 
 private fun isLoopbackIpLiteral(ip: String): Boolean {
-    if (ip == "::1" || ip == "0:0:0:0:0:0:0:1" || ip == "0000:0000:0000:0000:0000:0000:0000:0001") {
-        return true
+    if (isIpv4Loopback(ip)) return true
+    // 完整展开 IPv6 后再判断，覆盖 ::1 的各种合法写法（0::1、::0:1 等）
+    // 与展开式 IPv4 映射地址（0:0:0:0:0:ffff:7f00:1，双栈监听时的常见形态）
+    val groups = expandIpv6Groups(ip) ?: return false
+    if (groups.take(7).all { it == 0u } && groups[7] == 1u) return true
+    if (groups.take(5).all { it == 0u } && groups[5] == 0xFFFFu) {
+        return (groups[6] shr 8) == 127u
     }
-    if (ip.startsWith("::ffff:")) {
-        val mapped = ip.removePrefix("::ffff:")
-        if (mapped == "7f00:1" || mapped == "7f00:0001") return true
-        return isIpv4Loopback(mapped)
+    return false
+}
+
+/** 将任意合法 IPv6 文本展开为 8 个 16 位组；非法返回 null。支持 :: 压缩与内嵌 IPv4 尾部。 */
+private fun expandIpv6Groups(ip: String): List<UInt>? {
+    if (ip.isEmpty()) return null
+    val doubleColon = ip.indexOf("::")
+    if (doubleColon >= 0 && ip.indexOf("::", doubleColon + 1) >= 0) return null
+
+    fun parseSide(side: String): List<UInt>? {
+        if (side.isEmpty()) return emptyList()
+        val parts = side.split(':')
+        val out = mutableListOf<UInt>()
+        for ((i, p) in parts.withIndex()) {
+            if (p.isEmpty()) return null
+            if ('.' in p) {
+                if (i != parts.size - 1) return null
+                val v4 = parts4ToWords(p) ?: return null
+                out += v4
+            } else {
+                val v = p.toUIntOrNull(16) ?: return null
+                if (v > 0xFFFFu) return null
+                out += v
+            }
+        }
+        return out
     }
-    return isIpv4Loopback(ip)
+
+    if (doubleColon >= 0) {
+        val left = parseSide(ip.substring(0, doubleColon)) ?: return null
+        val right = parseSide(ip.substring(doubleColon + 2)) ?: return null
+        if (left.size + right.size > 7) return null
+        return left + List(8 - left.size - right.size) { 0u } + right
+    }
+    return parseSide(ip)?.takeIf { it.size == 8 }
+}
+
+private fun parts4ToWords(ip: String): List<UInt>? {
+    val parts = ip.split('.')
+    if (parts.size != 4) return null
+    val bytes = parts.map { it.toIntOrNull()?.takeIf { v -> v in 0..255 } ?: return null }
+    return listOf(
+        ((bytes[0] shl 8) or bytes[1]).toUInt(),
+        ((bytes[2] shl 8) or bytes[3]).toUInt(),
+    )
 }
 
 private fun isIpv4Loopback(ip: String): Boolean {
@@ -156,4 +200,3 @@ private fun normalizeAuthority(authority: String, defaultPort: Int): String? {
     if (host.isEmpty()) return null
     return if (port == defaultPort) host.lowercase() else "${host.lowercase()}:$port"
 }
-

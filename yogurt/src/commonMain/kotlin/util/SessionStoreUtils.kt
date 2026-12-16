@@ -49,10 +49,10 @@ fun loadAndroidSession(uin: Long, password: String): AndroidSessionStore = withF
         }
         saved
     } else {
-        t.println(TextColors.yellow("现有 Android SessionStore 与配置不匹配，正在创建新 SessionStore..."))
-        AndroidSessionStore.empty(uin, password).also {
-            saveSessionJson(Paths.androidSessionStore, it.toJson(includePassword = false))
-        }
+        // 不立即覆盖旧文件：uin 配错且登录失败时保留旧账号会话，
+        // 登录成功后由 configureSessionStoreAutoSave 覆盖
+        t.println(TextColors.yellow("现有 Android SessionStore 与配置不匹配，正在创建新 SessionStore（旧文件保留，登录成功后覆盖）..."))
+        AndroidSessionStore.empty(uin, password)
     }
 }
 
@@ -81,4 +81,3 @@ private fun saveSessionJson(path: Path, json: String) = withFs {
     tmp.moveTo(path)
     restrictFilePermissions(path)
 }
-

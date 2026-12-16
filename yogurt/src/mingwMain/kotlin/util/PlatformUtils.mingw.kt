@@ -21,7 +21,45 @@ actual fun restrictFilePermissions(path: Path) {
     // Windows 用户目录下默认继承当前用户 ACL
 }
 
-actual fun resolveHostAddresses(host: String): List<String> = emptyList()
+actual fun resolveHostAddresses(host: String): List<String>? = memScoped {
+    val wsa = alloc<WSADATA>()
+    if (WSAStartup(0x0202u.convert(), wsa.ptr) != 0) return@memScoped null
+    try {
+        val hints = alloc<ADDRINFOW>()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        val resultPtr = allocPointerTo<ADDRINFOW>()
+        if (GetAddrInfoW(host, null, hints.ptr, resultPtr.ptr) != 0) return@memScoped null
+        val head = resultPtr.value ?: return@memScoped null
+        val out = mutableListOf<String>()
+        var node: CPointer<ADDRINFOW>? = head
+        while (node != null) {
+            val info = node.pointed
+            val sa = info.ai_addr
+            if (sa != null) {
+                // INET6_ADDRSTRLEN = 46（含结尾 NUL）
+                val buf = allocArray<WCHARVar>(46)
+                val ok = when (sa.pointed.sa_family.toInt()) {
+                    AF_INET -> {
+                        val sin = sa.reinterpret<SOCKADDR_IN>()
+                        InetNtopW(AF_INET, sin.pointed.sin_addr.ptr, buf, 46.convert())
+                    }
+                    AF_INET6 -> {
+                        val sin6 = sa.reinterpret<SOCKADDR_IN6>()
+                        InetNtopW(AF_INET6, sin6.pointed.sin6_addr.ptr, buf, 46.convert())
+                    }
+                    else -> null
+                }
+                if (ok != null) out += buf.reinterpret<ShortVar>().toKString()
+            }
+            node = info.ai_next
+        }
+        FreeAddrInfoW(head)
+        out
+    } finally {
+        WSACleanup()
+    }
+}
 
 actual fun executeCommand(vararg args: String): CommandResult =
     withCommandTempFile { stdout, stderr ->
@@ -191,4 +229,3 @@ private fun quoteWindowsArgument(argument: String): String {
     result.append('"')
     return result.toString()
 }
-

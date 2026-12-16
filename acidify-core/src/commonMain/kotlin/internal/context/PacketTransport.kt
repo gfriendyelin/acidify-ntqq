@@ -130,6 +130,7 @@ internal class PacketTransport(
         cause: Throwable? = null,
         kickInfo: KickInfo? = null,
         reconnectable: Boolean = true,
+        emitEvent: Boolean = true,
     ) {
         val session = lifecycleMutex.withLock {
             activeSession.getAndSet(null)
@@ -140,6 +141,7 @@ internal class PacketTransport(
             cause = cause,
             kickInfo = kickInfo,
             reconnectable = reconnectable,
+            emitEvent = emitEvent,
         )
     }
 
@@ -300,6 +302,7 @@ internal class PacketTransport(
         kickInfo: KickInfo? = null,
         reconnectable: Boolean = true,
         fromReader: Boolean = false,
+        emitEvent: Boolean = true,
     ) {
         val terminal = session.terminalDisconnectOrNull()
         val finalReason = terminal?.reason ?: reason
@@ -335,7 +338,7 @@ internal class PacketTransport(
             } finally {
                 session.selectorManager.close()
             }
-            if (firstDisconnect) {
+            if (firstDisconnect && emitEvent) {
                 onDisconnect(finalReason, finalCause, finalKickInfo, finalReconnectable)
             }
         } finally {

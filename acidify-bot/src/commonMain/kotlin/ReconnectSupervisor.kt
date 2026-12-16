@@ -185,7 +185,11 @@ public class ReconnectSupervisor internal constructor(
         val _ = internalDisconnectDepth.incrementAndGet()
         try {
             if (bot.client.connectionState.value !is ConnectionState.Disconnected) {
-                bot.client.disconnect(reason)
+                // emitEvent=false：内部清理断开不再发出 Disconnected 事件。
+                // 旧实现依赖 depth 时间窗守卫，但事件经缓冲 SharedFlow 异步消费，
+                // 处理时 depth 几乎必然已归零，会把内部断开当成用户主动下线，
+                // 取消正在运行的重连循环并发出假 Offline。从源头不发事件即无此竞态。
+                bot.client.disconnect(reason, emitEvent = false)
             }
         } catch (e: CancellationException) {
             throw e
@@ -313,4 +317,3 @@ public class ReconnectSupervisor internal constructor(
         ) : ReconnectOutcome
     }
 }
-

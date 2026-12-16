@@ -67,25 +67,29 @@ public open class MilkyContext(
 
     init {
         val _ = application.monitor.subscribe(ApplicationStarted) {
-            val resolvedBot = botRef.value ?: application.dependencies.resolve<Bot<*>>().also {
-                botRef.value = it
-            }
+            // dependencies.resolve 是 suspend 函数，不能在非挂起的 monitor 回调里直接调用；
+            // 放入协程中解析（解析完成前 botOrNull 为 null，HTTP 层按 503 处理）
             val _ = launch {
-                for (event in eventChannel) {
-                    eventFlow.emit(event)
+                val resolvedBot = botRef.value ?: application.dependencies.resolve<Bot<*>>().also {
+                    botRef.value = it
                 }
-            }
-            val _ = launch {
-                val logger = resolvedBot.client.createLogger("MilkyContext")
-                resolvedBot.events.collect {
-                    try {
-                        val milkyEvent = transformBotEvent(it) ?: return@collect
-                        val _ = eventChannel.trySend(milkyEvent)
-                    } catch (e: Exception) {
-                        if (e is CancellationException) {
-                            currentCoroutineContext().ensureActive()
+                val _ = launch {
+                    for (event in eventChannel) {
+                        eventFlow.emit(event)
+                    }
+                }
+                val _ = launch {
+                    val logger = resolvedBot.client.createLogger("MilkyContext")
+                    resolvedBot.events.collect {
+                        try {
+                            val milkyEvent = transformBotEvent(it) ?: return@collect
+                            val _ = eventChannel.trySend(milkyEvent)
+                        } catch (e: Exception) {
+                            if (e is CancellationException) {
+                                currentCoroutineContext().ensureActive()
+                            }
+                            logger.w(e) { "处理事件 ${it::class.simpleName} 时发生错误" }
                         }
-                        logger.w(e) { "处理事件 ${it::class.simpleName} 时发生错误" }
                     }
                 }
             }
@@ -96,4 +100,3 @@ public open class MilkyContext(
     public suspend fun resolveUri(uri: String): MediaSource =
         scope.track(uriResolver(uri))
 }
-

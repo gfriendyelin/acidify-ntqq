@@ -237,7 +237,6 @@ public class DeepSukiSignProvider(
                 if (remainingMs <= 0L) break
                 try {
                     if (withTimeoutOrNull(remainingMs) { inFlightCount.first { it == 0 } } == null) break
-                    val currentEpoch = stateMutex.withLock { sessionEpoch }
                     val batch = api.poll(machineId = machineId, waitMs = 0)
                     if (!batch.supported) {
                         disableChannel("签名服务不支持 /channel/poll")
@@ -249,6 +248,9 @@ public class DeepSukiSignProvider(
                         delay(200L)
                         continue
                     }
+                    // epoch 在 poll 返回后读取，避免 poll 期间发生 syncSession 时
+                    // 把新 epoch 的请求打上旧 epoch 而被 relay 门丢弃
+                    val currentEpoch = stateMutex.withLock { sessionEpoch }
                     relayRequests(gen, currentEpoch, batch.requests)
                 } catch (e: CancellationException) {
                     throw e
@@ -297,9 +299,7 @@ public class DeepSukiSignProvider(
                 while (isActive) {
                     delay(channelPollIntervalSeconds.seconds)
                     if (!t.isOnline) continue
-                    val (supported, currentEpoch) = stateMutex.withLock {
-                        (channelSupported && generation == gen) to sessionEpoch
-                    }
+                    val supported = stateMutex.withLock { channelSupported && generation == gen }
                     if (!supported) break
                     try {
                         if (pollFailed) {
@@ -316,6 +316,8 @@ public class DeepSukiSignProvider(
                             break
                         }
                         if (batch.requests.isNotEmpty()) {
+                            // epoch 在 poll 返回后读取（理由同 beforeOnline）
+                            val currentEpoch = stateMutex.withLock { sessionEpoch }
                             relayRequests(gen, currentEpoch, batch.requests)
                         }
                     } catch (e: CancellationException) {
@@ -492,9 +494,11 @@ public class DeepSukiSignProvider(
                     stateMutex.withLock {
                         dispatchJobs.remove(self)
                         if (generation == gen && sessionEpoch == epoch) {
-                            if (activeRequestIds.remove(req.id)) {
-                                inFlightCount.value = (inFlightCount.value - 1).coerceAtLeast(0)
-                            }
+                            // 无条件递减：id 可能已被 ≥256 淘汰策略移出集合，
+                            // 条件递减会造成 inFlightCount 永久泄漏 +1。
+                            // 跨 generation/epoch 的旧 job 不递减（计数已在重置点清零）。
+                            activeRequestIds.remove(req.id)
+                            inFlightCount.value = (inFlightCount.value - 1).coerceAtLeast(0)
                         }
                     }
                 }
@@ -600,4 +604,3 @@ public class DeepSukiSignProvider(
         logger?.w { reason }
     }
 }
-
