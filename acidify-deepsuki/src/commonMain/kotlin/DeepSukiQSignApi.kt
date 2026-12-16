@@ -80,6 +80,7 @@ internal data class QSignChannelResponse(
 internal data class ChannelBatch(
     val supported: Boolean,
     val requests: List<QSignChannelRequest>,
+    val staleRequestId: Boolean = false,
 )
 
 internal class DeepSukiQSignApi(
@@ -137,6 +138,7 @@ internal class DeepSukiQSignApi(
             data = dataHex,
             waitMs = waitMs.coerceIn(0, 200),
         ),
+        ignoreUnknownReqId = true,
     )
 
     suspend fun poll(machineId: String, waitMs: Int = 0): ChannelBatch = postChannel(
@@ -149,18 +151,21 @@ internal class DeepSukiQSignApi(
 
     suspend fun close(machineId: String) {
         try {
-            client.post("$baseUrl/channel/close") {
+            val _ = client.post("$baseUrl/channel/close") {
                 contentType(ContentType.Application.Json)
                 setBody(QSignChannelCloseBody(machineId = machineId))
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // Best-effort cleanup.
         }
     }
 
-    private suspend inline fun <reified T> postChannel(path: String, body: T): ChannelBatch {
+    private suspend inline fun <reified T> postChannel(
+        path: String,
+        body: T,
+        ignoreUnknownReqId: Boolean = false,
+    ): ChannelBatch {
         val resp = client.post("$baseUrl$path") {
             contentType(ContentType.Application.Json)
             setBody(body)
@@ -170,12 +175,20 @@ internal class DeepSukiQSignApi(
         }
         if (resp.status != HttpStatusCode.OK) {
             val detail = resp.bodyAsText().take(200)
+            if (ignoreUnknownReqId && "unknown req_id" in detail) {
+                return ChannelBatch(supported = true, requests = emptyList(), staleRequestId = true)
+            }
             throw UrlSignException("channel HTTP ${resp.status.value}: $detail", resp.status.value)
         }
         val parsed = resp.body<QSignChannelResponse>()
         if (!parsed.ok) {
-            throw UrlSignException(parsed.error ?: "channel $path returned ok=false", -1)
+            val err = parsed.error.orEmpty()
+            if (ignoreUnknownReqId && "unknown req_id" in err) {
+                return ChannelBatch(supported = true, requests = emptyList(), staleRequestId = true)
+            }
+            throw UrlSignException(err.ifEmpty { "channel $path returned ok=false" }, -1)
         }
         return ChannelBatch(supported = true, requests = parsed.requests)
     }
 }
+

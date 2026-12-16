@@ -3,6 +3,7 @@ package org.ntqqrev.acidify
 import io.ktor.client.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.serialization.kotlinx.json.*
+import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -91,6 +92,7 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
 
     private val connectionStateMut = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     public val connectionState: StateFlow<ConnectionState> = connectionStateMut.asStateFlow()
+    private val manualOffline = atomic(false)
 
     private val eventsMut = MutableSharedFlow<ProtocolEvent>(
         extraBufferCapacity = config.eventBuffer.extraCapacity,
@@ -182,10 +184,13 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
             }
         },
         onDisconnect = { reason, cause, kickInfo, reconnectable ->
+            val allowReconnect = reconnectable && !manualOffline.value
             connectionStateMut.value = ConnectionState.Disconnected
-            driver.securityChannel?.onOffline(kicked = false)
+            if (kickInfo == null) {
+                driver.securityChannel?.onOffline(kicked = false)
+            }
             clearSessionContexts()
-            eventsMut.emit(ProtocolEvent.Disconnected(reason, cause, kickInfo, reconnectable))
+            eventsMut.emit(ProtocolEvent.Disconnected(reason, cause, kickInfo, allowReconnect))
         },
     )
 
@@ -226,7 +231,8 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
 
     public suspend fun disconnect(reason: String = "Disconnected by client") {
         connectionStateMut.value = ConnectionState.Closing
-        transport.disconnect(reason)
+        stopHeartbeat()
+        transport.disconnect(reason = reason, reconnectable = false)
         connectionStateMut.value = ConnectionState.Disconnected
     }
 
@@ -296,12 +302,14 @@ public class AcidifyClient<out A : AuthApi> internal constructor(
     }
 
     internal suspend fun markOnline() {
+        manualOffline.value = false
         connectionStateMut.value = ConnectionState.Online(session.uin, session.uid)
         startHeartbeat()
         driver.securityChannel?.onOnline()
     }
 
     internal suspend fun markOffline() {
+        manualOffline.value = true
         stopHeartbeat()
         driver.securityChannel?.onOffline(kicked = false)
         clearSessionContexts()

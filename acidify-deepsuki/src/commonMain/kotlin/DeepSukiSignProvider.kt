@@ -25,7 +25,6 @@ private const val CMD_SSO_REPORT = "trpc.o3.report.Report.SsoReport"
 private const val CMD_SSO_HEARTBEAT = "trpc.qq_new_tech.status_svc.StatusService.SsoHeartBeat"
 private const val CMD_SSO_SECURE_ACCESS = "trpc.o3.ecdh_access.EcdhAccess.SsoSecureAccess"
 
-// 借鉴 nt-protocol: -10122 表示命令不被当前协议档案允许, 权限固定, 缓存后不再白发
 private const val SSO_RET_CMD_NOT_PERMITTED = -10122
 
 private val securityKeyEstablishmentCommands = setOf(
@@ -42,7 +41,6 @@ private val easyLoginCommands = setOf(
     "trpc.login.ecdh.EcdhService.SsoNTLoginRefreshA2",
 )
 
-// 对齐 DeepSukiQQNT (qqnt/src/sign/whitelist.cpp) 针对 Linux 3.2.36-55173 / Windows 9.9.38 的全量签名白名单
 private val deepSukiCommandWhitelist: Set<String> =
     linuxCommandWhitelist +
         macAndWinCommandWhitelist +
@@ -60,12 +58,6 @@ private val deepSukiCommandWhitelist: Set<String> =
             "trpc.qq_new_tech.status_svc.StatusService.SetStatus",
         )
 
-/**
- * [SecurityChannelSignProvider] implementation backed by a self-hosted DeepSuki-QSign server.
- *
- * Handles standard packet signing (`POST /sign`) and relays the bidirectional `trpc.o3.*`
- * security channel (`/channel/session`, `/channel/complete`, `/channel/poll`, `/channel/close`).
- */
 public class DeepSukiSignProvider(
     public val url: String,
     public val token: String = "",
@@ -114,22 +106,21 @@ public class DeepSukiSignProvider(
     private var transport: SecurityChannelTransport? = null
     private var scope: CoroutineScope? = null
     private var logger: Logger? = null
-    // 终态标志：close() 后拒绝新的 sign()，由 stateMutex 保护
     private var closed = false
 
     private var generation: Long = 0L
+    // 每次调用 /channel/session 重建 QSign worker 上下文时递增，阻止重建前的旧 req_id 回传导致 HTTP 500 unknown req_id
+    private var sessionEpoch: Long = 0L
     private var channelSupported: Boolean = true
     private var pollJob: Job? = null
     private val activeRequestIds = mutableSetOf<Long>()
     private val dispatchJobs = mutableListOf<Job>()
-    // 借鉴 nt-protocol ESK→SA→SsoInfoSync 时序: SA 显式成功才算通道就绪
     private var secureAccessEstablished = false
-    // 借鉴 nt-protocol ensureSignTokenFresh: 上下文重建最小间隔, 避免频繁重连导致 worker 重启风暴
     private var lastSessionSyncMark: TimeSource.Monotonic.ValueTimeMark? = null
     private var lastSessionSyncUin: String? = null
-    // 借鉴 nt-protocol unsupportedCmds: 撞过 -10122 的命令不再重发
     private val unsupportedCmds = mutableSetOf<String>()
-    private data class DeferredRequest(val uin: Long, val request: QSignChannelRequest)
+
+    private data class DeferredRequest(val uin: Long, val epoch: Long, val request: QSignChannelRequest)
     private val deferredAuthenticatedRequests = mutableListOf<DeferredRequest>()
 
     public override fun attach(transport: SecurityChannelTransport, scope: CoroutineScope) {
@@ -147,14 +138,12 @@ public class DeepSukiSignProvider(
             return null
         }
 
-        // 若前序 SsoKeyExchange 触发了安全通道密钥建立，等待完成后再签 EasyLogin，避免 token=0 抢跑导致 140022015
         if (request.cmd in easyLoginCommands && inFlightCount.value > 0) {
-            withTimeoutOrNull(5_000L) {
+            val _ = withTimeoutOrNull(5_000L) {
                 inFlightCount.first { it == 0 }
             }
         }
 
-        // 扫码获取/轮询二维码阶段 (wtlogin.trans_emp) 保持与 beforeQrLogin 一致的 uin=0，避免提前使用 fallbackUin 导致 worker 重启串号
         val effectiveUin = if (request.cmd == CMD_TRANS_EMP) {
             0L
         } else {
@@ -163,6 +152,7 @@ public class DeepSukiSignProvider(
                 ?: fallbackUin
         }
 
+        val (gen, epoch) = stateMutex.withLock { generation to sessionEpoch }
         val resp = api.sign(
             QSignRequestBody(
                 cmd = request.cmd,
@@ -173,13 +163,12 @@ public class DeepSukiSignProvider(
                 qimei = qimei,
             ),
         )
-        val value = resp.value!!
+        val value = requireNotNull(resp.value) { "Empty sign value" }
         if (resp.channelRequests.isNotEmpty()) {
             val currentScope = scope
             if (currentScope != null) {
-                val gen = stateMutex.withLock { generation }
-                currentScope.launch {
-                    relayRequests(gen, resp.channelRequests)
+                val _ = currentScope.launch {
+                    relayRequests(gen, epoch, resp.channelRequests)
                 }
             }
         }
@@ -204,36 +193,42 @@ public class DeepSukiSignProvider(
         val t = transport ?: return
         val machineId = t.guid.toHexString()
         val effectiveUin = t.uin.takeIf { it != 0L } ?: fallbackUin
+        val uinStr = effectiveUin.toString()
         logger?.i { "准备上线：QSign=${url}，uin=$effectiveUin，machineId=$machineId" }
+
         val gen: Long
+        val epoch: Long
         val deferred: List<QSignChannelRequest>
+        val skipResync: Boolean
+
         stateMutex.withLock {
             channelSupported = true
             gen = generation
             val pending = deferredAuthenticatedRequests.toList()
             deferredAuthenticatedRequests.clear()
-            // T5: only replay requests created in this uin context; older ones were cleared by worker INIT
-            val (fresh, stale) = pending.partition { it.uin == effectiveUin }
+            val (fresh, stale) = pending.partition { it.uin == effectiveUin && it.epoch == sessionEpoch }
             deferred = fresh.map { it.request }
             if (stale.isNotEmpty()) {
-                logger?.i { "丢弃旧登录上下文的安全通道请求 ${stale.size} 条（uin 不匹配）" }
+                logger?.i { "丢弃过期登录上下文的安全通道请求 ${stale.size} 条" }
             }
-        }
-        if (deferred.isNotEmpty()) {
-            logger?.d { "补发暂存的认证后安全通道请求: ${deferred.size} 条" }
-            relayRequests(gen, deferred)
-        }
-        // 借鉴 nt-protocol: 同一 uin 上下文 SA 已建立、或距上次重建不足 30s 时不重建 worker 上下文
-        val uinStr = effectiveUin.toString()
-        val skipResync = stateMutex.withLock {
+            // 若存在新产生的密钥协商请求，说明 QSign 刚发起新一轮握手，必须等待新 SA 完成
+            if (deferred.any { it.cmd in securityKeyEstablishmentCommands && it.cmd != CMD_SSO_SECURE_ACCESS }) {
+                secureAccessEstablished = false
+            }
             val mark = lastSessionSyncMark
-            lastSessionSyncUin == uinStr &&
+            skipResync = lastSessionSyncUin == uinStr &&
                 (secureAccessEstablished || (mark != null && mark.elapsedNow() < 30.seconds))
+            epoch = sessionEpoch
         }
+
         if (!skipResync) {
+            // 若需重建 worker 上下文，旧 epoch 的暂存请求在 worker INIT 后已失效，直接以新会话为准
             syncSession(gen, uin = uinStr, machineId = machineId)
+        } else if (deferred.isNotEmpty()) {
+            logger?.d { "补发暂存的认证后安全通道请求: ${deferred.size} 条" }
+            relayRequests(gen, epoch, deferred)
         }
-        // 循环直到无在途请求、轮询无新请求, 且 SA 显式成功
+
         val budget = beforeOnlineWaitMillis
         if (budget > 0L) {
             val started = TimeSource.Monotonic.markNow()
@@ -242,19 +237,19 @@ public class DeepSukiSignProvider(
                 if (remainingMs <= 0L) break
                 try {
                     if (withTimeoutOrNull(remainingMs) { inFlightCount.first { it == 0 } } == null) break
+                    val currentEpoch = stateMutex.withLock { sessionEpoch }
                     val batch = api.poll(machineId = machineId, waitMs = 0)
                     if (!batch.supported) {
                         disableChannel("签名服务不支持 /channel/poll")
                         break
                     }
                     if (batch.requests.isEmpty()) {
-                        // 队列排空但 SA 未成功: 可能处于 ESK→SA 两次握手请求的间隙, 继续等 worker 下发后续请求
                         val ready = stateMutex.withLock { secureAccessEstablished && generation == gen }
                         if (ready) break
                         delay(200L)
                         continue
                     }
-                    relayRequests(gen, batch.requests)
+                    relayRequests(gen, currentEpoch, batch.requests)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -274,18 +269,17 @@ public class DeepSukiSignProvider(
         val t = transport ?: return
         if (channelPollIntervalSeconds <= 0L) return
 
-        currentScope.launch {
+        val _ = currentScope.launch {
             val gen = stateMutex.withLock {
                 if (!channelSupported) return@launch
                 pollJob?.cancel()
                 generation
             }
 
-            // 对齐 DeepSukiQQNT startSsoHeartbeat：上线后立即发一次带签名的 SsoHeartBeat
-            currentScope.launch {
+            val _ = currentScope.launch {
                 try {
                     if (t.isOnline && t.isAuthenticated) {
-                        t.sendChannelPacket(
+                        val _ = t.sendChannelPacket(
                             cmd = CMD_SSO_HEARTBEAT,
                             payload = byteArrayOf(0x08, 0x01),
                             authenticated = true,
@@ -303,27 +297,37 @@ public class DeepSukiSignProvider(
                 while (isActive) {
                     delay(channelPollIntervalSeconds.seconds)
                     if (!t.isOnline) continue
-                    val supported = stateMutex.withLock { channelSupported && generation == gen }
+                    val (supported, currentEpoch) = stateMutex.withLock {
+                        (channelSupported && generation == gen) to sessionEpoch
+                    }
                     if (!supported) break
                     try {
-                        val batch = api.poll(machineId = machineId, waitMs = 0)
                         if (pollFailed) {
-                            logger?.i { "安全通道轮询已恢复" }
+                            // QSign 容器可能刚重启恢复，主动同步一次 session 确保 worker 上下文存活
+                            val effectiveUin = (t.uin.takeIf { it != 0L } ?: fallbackUin).toString()
+                            logger?.i { "安全通道轮询正在从故障恢复，重新同步签名会话 (uin=$effectiveUin)" }
+                            syncSession(gen, uin = effectiveUin, machineId = machineId)
                             pollFailed = false
+                            continue
                         }
+                        val batch = api.poll(machineId = machineId, waitMs = 0)
                         if (!batch.supported) {
                             disableChannel("签名服务不支持 /channel/poll")
                             break
                         }
                         if (batch.requests.isNotEmpty()) {
-                            relayRequests(gen, batch.requests)
+                            relayRequests(gen, currentEpoch, batch.requests)
                         }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         if (!pollFailed) {
-                            logger?.w(e) { "安全通道轮询失败，将继续重试" }
+                            logger?.w(e) { "安全通道轮询失败，已标记上下文待恢复并将继续重试" }
                             pollFailed = true
+                            stateMutex.withLock {
+                                secureAccessEstablished = false
+                                lastSessionSyncMark = null
+                            }
                         }
                     }
                 }
@@ -340,22 +344,27 @@ public class DeepSukiSignProvider(
 
     public override fun onOffline(kicked: Boolean) {
         val currentScope = scope
-        currentScope?.launch {
-            stateMutex.withLock {
+        val _ = currentScope?.launch {
+            val staleJobs = stateMutex.withLock {
                 generation++
                 pollJob?.cancel()
                 pollJob = null
+                val jobs = dispatchJobs.toList()
+                dispatchJobs.clear()
                 activeRequestIds.clear()
                 deferredAuthenticatedRequests.clear()
                 unsupportedCmds.clear()
                 inFlightCount.value = 0
+                // 断线后重置 SA 就绪标记；若距上次 syncSession 不足 30s 仍受 lastSessionSyncMark 保护防风暴，
+                // 超过 30s 后重连则会重新同步会话，避免 QSign 重启或长时间断线后通道失步
+                secureAccessEstablished = false
                 if (kicked) {
-                    // 被踢后 api.close 会销毁 worker 上下文, 下次上线必须重建, 不受 30s 间隔限制
-                    secureAccessEstablished = false
                     lastSessionSyncMark = null
                     lastSessionSyncUin = null
                 }
+                jobs
             }
+            staleJobs.forEach { it.cancel() }
             if (kicked) {
                 val t = transport
                 if (t != null) {
@@ -375,6 +384,7 @@ public class DeepSukiSignProvider(
             if (closed) return
             closed = true
             generation++
+            sessionEpoch++
             pollJob?.cancel()
             pollJob = null
             activeRequestIds.clear()
@@ -382,8 +392,7 @@ public class DeepSukiSignProvider(
             inFlightCount.value = 0
             transport to dispatchJobs.toList()
         }
-        // 等在途 dispatch 协程退出后再关 httpClient，避免在途请求被硬切
-        withTimeoutOrNull(5.seconds) { jobs.forEach { it.join() } }
+        val _ = withTimeoutOrNull(5.seconds) { jobs.forEach { it.join() } }
         if (t != null) {
             try {
                 api.close(t.guid.toHexString())
@@ -398,13 +407,19 @@ public class DeepSukiSignProvider(
     }
 
     private suspend fun syncSession(gen: Long, uin: String, machineId: String) {
-        val supported = stateMutex.withLock {
-            if (!channelSupported || generation != gen) return@withLock false
+        val (supported, newEpoch, oldJobs) = stateMutex.withLock {
+            if (!channelSupported || generation != gen) return@withLock Triple(false, 0L, emptyList())
+            sessionEpoch++
             lastSessionSyncMark = TimeSource.Monotonic.markNow()
             lastSessionSyncUin = uin
             secureAccessEstablished = false
-            true
+            activeRequestIds.clear()
+            inFlightCount.value = 0
+            val jobs = dispatchJobs.toList()
+            dispatchJobs.clear()
+            Triple(true, sessionEpoch, jobs)
         }
+        oldJobs.forEach { it.cancel() }
         if (!supported) return
         try {
             val batch = api.updateSession(
@@ -417,9 +432,9 @@ public class DeepSukiSignProvider(
                 disableChannel("签名服务未提供 /channel/session 接口")
                 return
             }
-            logger?.i { "签名上下文已建立/重建 (uin=$uin)，待处理请求 ${batch.requests.size} 条" }
+            logger?.i { "签名上下文已建立/重建 (uin=$uin, epoch=$newEpoch)，待处理请求 ${batch.requests.size} 条" }
             if (batch.requests.isNotEmpty()) {
-                relayRequests(gen, batch.requests)
+                relayRequests(gen, newEpoch, batch.requests)
             }
         } catch (e: CancellationException) {
             throw e
@@ -428,7 +443,7 @@ public class DeepSukiSignProvider(
         }
     }
 
-    private suspend fun relayRequests(gen: Long, requests: List<QSignChannelRequest>) {
+    private suspend fun relayRequests(gen: Long, epoch: Long, requests: List<QSignChannelRequest>) {
         val t = transport ?: return
         val currentScope = scope ?: return
         val authenticated = t.isAuthenticated
@@ -438,14 +453,17 @@ public class DeepSukiSignProvider(
 
         val toDispatch = mutableListOf<QSignChannelRequest>()
         stateMutex.withLock {
-            if (!channelSupported || generation != gen) return
+            if (!channelSupported || generation != gen || sessionEpoch != epoch) return
             for (req in requests) {
                 if (req.id <= 0L || req.cmd.isEmpty()) continue
+                if (req.cmd == CMD_ESTABLISH_SHARE_KEY) {
+                    secureAccessEstablished = false
+                }
                 if (waitForTickets) {
                     val currentUin = t.uin
-                    if (deferredAuthenticatedRequests.none { it.request.id == req.id }) {
+                    if (deferredAuthenticatedRequests.none { it.request.id == req.id && it.epoch == epoch }) {
                         if (deferredAuthenticatedRequests.size < 32) {
-                            deferredAuthenticatedRequests.add(DeferredRequest(currentUin, req))
+                            deferredAuthenticatedRequests.add(DeferredRequest(currentUin, epoch, req))
                             logger?.d { "安全通道请求等待登录票据: ${req.cmd} (id=${req.id}, uin=$currentUin)" }
                         } else {
                             logger?.w { "待认证安全通道请求队列已满，忽略 ${req.cmd} (id=${req.id})" }
@@ -454,7 +472,6 @@ public class DeepSukiSignProvider(
                     continue
                 }
                 if (activeRequestIds.size >= 256) {
-                    // 淘汰最旧的一个 id，而不是整体 clear()：保留其余在途请求的去重保护
                     activeRequestIds.firstOrNull()?.let { activeRequestIds.remove(it) }
                 }
                 if (activeRequestIds.add(req.id)) {
@@ -466,17 +483,18 @@ public class DeepSukiSignProvider(
 
         val machineId = t.guid.toHexString()
         for (req in toDispatch) {
-            currentScope.launch {
+            val _ = currentScope.launch {
                 val self = coroutineContext[Job]!!
                 stateMutex.withLock { dispatchJobs.add(self) }
                 try {
-                    dispatchSingleRequest(gen, t, machineId, req, authenticated)
+                    dispatchSingleRequest(gen, epoch, t, machineId, req, authenticated)
                 } finally {
                     stateMutex.withLock {
                         dispatchJobs.remove(self)
-                        if (generation == gen) {
-                            activeRequestIds.remove(req.id)
-                            inFlightCount.value = (inFlightCount.value - 1).coerceAtLeast(0)
+                        if (generation == gen && sessionEpoch == epoch) {
+                            if (activeRequestIds.remove(req.id)) {
+                                inFlightCount.value = (inFlightCount.value - 1).coerceAtLeast(0)
+                            }
                         }
                     }
                 }
@@ -486,6 +504,7 @@ public class DeepSukiSignProvider(
 
     private suspend fun dispatchSingleRequest(
         gen: Long,
+        epoch: Long,
         t: SecurityChannelTransport,
         machineId: String,
         req: QSignChannelRequest,
@@ -496,9 +515,8 @@ public class DeepSukiSignProvider(
         var responseHex = ""
         var ssoRetCode = 0
 
-        // 借鉴 nt-protocol unsupportedCmds: 已知无权限的命令不再走网络, 直接回传失败
         val knownUnsupported = stateMutex.withLock {
-            if (generation != gen) return
+            if (generation != gen || sessionEpoch != epoch) return
             req.cmd in unsupportedCmds
         }
         try {
@@ -530,19 +548,20 @@ public class DeepSukiSignProvider(
             logger?.w { "安全通道命令 ${req.cmd} 不被当前协议允许 (-10122)，后续不再重发" }
         }
 
+        val stillValid = stateMutex.withLock {
+            if (generation != gen || sessionEpoch != epoch) return@withLock false
+            if (ok && req.cmd == CMD_SSO_SECURE_ACCESS) {
+                secureAccessEstablished = true
+            }
+            channelSupported
+        }
+        if (!stillValid) return
+
         if (req.cmd in securityKeyEstablishmentCommands || req.cmd == CMD_SSO_REPORT) {
             val tag = if (req.cmd == CMD_SSO_REPORT) "安全通道上报" else "安全通道密钥建立"
             if (ok) logger?.i { "$tag 响应成功 (${req.cmd}, id=${req.id})" }
             else logger?.w { "$tag 失败 (${req.cmd}, id=${req.id}: $label)" }
         }
-
-        val stillValid = stateMutex.withLock {
-            if (ok && req.cmd == CMD_SSO_SECURE_ACCESS && generation == gen) {
-                secureAccessEstablished = true
-            }
-            channelSupported && generation == gen
-        }
-        if (!stillValid) return
 
         try {
             val waitMs = if (ok && req.cmd == CMD_ESTABLISH_SHARE_KEY) 100 else 20
@@ -554,11 +573,15 @@ public class DeepSukiSignProvider(
                 dataHex = responseHex,
                 waitMs = waitMs,
             )
+            if (next.staleRequestId) {
+                logger?.d { "忽略已过期签名上下文的回传请求 (id=${req.id}, cmd=${req.cmd})" }
+                return
+            }
             logger?.d { "/channel/complete 回传完成 (id=${req.id}, cmd=${req.cmd}, ok=$ok, ssoRetCode=$ssoRetCode)" }
             if (!next.supported) {
                 disableChannel("签名服务不支持 /channel/complete")
             } else if (next.requests.isNotEmpty()) {
-                relayRequests(gen, next.requests)
+                relayRequests(gen, epoch, next.requests)
             }
         } catch (e: CancellationException) {
             throw e
@@ -577,3 +600,4 @@ public class DeepSukiSignProvider(
         logger?.w { reason }
     }
 }
+

@@ -3,11 +3,25 @@
 package org.ntqqrev.yogurt.util
 
 import kotlinx.cinterop.*
+import kotlinx.io.files.Path
 import org.ntqqrev.ktfs.withFs
 import platform.windows.*
 import platform.windows.CloseHandle as closeHandle
 
 internal actual fun normalizeFileUriPath(path: String): String = stripWindowsDrivePrefix(path)
+
+actual fun getEnvValue(name: String): String? = memScoped {
+    val bufSize = 4096u
+    val buf = allocArray<WCHARVar>(bufSize.toInt())
+    val len = GetEnvironmentVariableW(name, buf, bufSize)
+    if (len == 0u || len >= bufSize) null else buf.reinterpret<ShortVar>().toKString()
+}
+
+actual fun restrictFilePermissions(path: Path) {
+    // Windows 用户目录下默认继承当前用户 ACL
+}
+
+actual fun resolveHostAddresses(host: String): List<String> = emptyList()
 
 actual fun executeCommand(vararg args: String): CommandResult =
     withCommandTempFile { stdout, stderr ->
@@ -140,7 +154,6 @@ actual fun executeCommand(vararg args: String): CommandResult =
         }
     }
 
-// 子进程（ffmpeg/silk 编解码等）最长等待时间，避免挂死时永久阻塞调用方。
 private const val COMMAND_TIMEOUT_MS: UInt = 120_000u
 
 private fun buildWindowsCommandLine(args: Array<out String>): String =
@@ -178,3 +191,4 @@ private fun quoteWindowsArgument(argument: String): String {
     result.append('"')
     return result.toString()
 }
+

@@ -8,7 +8,6 @@ import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import org.ntqqrev.acidify.bot.Bot
 import org.ntqqrev.acidify.event.ProtocolEvent
@@ -20,6 +19,7 @@ import org.ntqqrev.yogurt.YogurtApp.t
 
 fun loadPcSession(expectedUin: Long): PcSessionStore = withFs {
     if (!Paths.pcSessionStore.exists) return@withFs PcSessionStore.empty()
+    restrictFilePermissions(Paths.pcSessionStore)
     val saved = PcSessionStore.fromJson(Paths.pcSessionStore.readText())
     if (expectedUin == 0L || saved.uin == 0L || saved.uin == expectedUin) {
         saved
@@ -33,20 +33,26 @@ fun loadAndroidSession(uin: Long, password: String): AndroidSessionStore = withF
     if (!Paths.androidSessionStore.exists) {
         return@withFs AndroidSessionStore.empty(uin, password).also {
             t.println("未找到 Android SessionStore，正在创建新的 SessionStore 并保存到文件...")
-            saveSessionJson(Paths.androidSessionStore, it.toJsonWithoutPassword())
+            saveSessionJson(Paths.androidSessionStore, it.toJson(includePassword = false))
         }
     }
-    val saved = AndroidSessionStore.fromJson(Paths.androidSessionStore.readText())
+    restrictFilePermissions(Paths.androidSessionStore)
+    val rawText = Paths.androidSessionStore.readText()
+    val saved = AndroidSessionStore.fromJson(rawText)
     if (saved.uin == uin) {
-        // 密码只来自配置文件，不落盘；旧版本文件中残留的密码在此清除
-        if (saved.password.isNotEmpty()) {
-            saveSessionJson(Paths.androidSessionStore, saved.toJsonWithoutPassword())
-        }
+        val hadLegacyPasswordOnDisk = runCatching {
+            "password" in Json.parseToJsonElement(rawText).jsonObject
+        }.getOrDefault(false)
         saved.password = password
+        if (hadLegacyPasswordOnDisk) {
+            saveSessionJson(Paths.androidSessionStore, saved.toJson(includePassword = false))
+        }
         saved
     } else {
         t.println(TextColors.yellow("现有 Android SessionStore 与配置不匹配，正在创建新 SessionStore..."))
-        AndroidSessionStore.empty(uin, password)
+        AndroidSessionStore.empty(uin, password).also {
+            saveSessionJson(Paths.androidSessionStore, it.toJson(includePassword = false))
+        }
     }
 }
 
@@ -61,22 +67,18 @@ fun Application.configureSessionStoreAutoSave() = launch(start = CoroutineStart.
             }
 
             is AndroidSessionStore -> {
-                saveSessionJson(Paths.androidSessionStore, session.toJsonWithoutPassword())
+                saveSessionJson(Paths.androidSessionStore, session.toJson(includePassword = false))
                 logger.i { "Android SessionStore 已保存至 ${withFs { Paths.androidSessionStore.absolute }}" }
             }
         }
     }
 }
 
-/** 临时文件 + 原子重命名，避免写入中途崩溃导致会话文件损坏。 */
 private fun saveSessionJson(path: Path, json: String) = withFs {
     val tmp = Path("$path.tmp")
     tmp.writeText(json)
+    restrictFilePermissions(tmp)
     tmp.moveTo(path)
+    restrictFilePermissions(path)
 }
 
-/** 序列化时剔除 password 字段，避免明文密码落盘（不修改内存中的会话对象）。 */
-private fun AndroidSessionStore.toJsonWithoutPassword(): String {
-    val obj = Json.parseToJsonElement(toJson()).jsonObject
-    return JsonObject(obj.filterKeys { it != "password" }).toString()
-}

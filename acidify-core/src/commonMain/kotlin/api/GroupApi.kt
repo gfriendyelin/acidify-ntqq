@@ -56,12 +56,18 @@ public class GroupApi internal constructor(
      */
     public suspend fun fetchMembers(groupUin: Long): List<GroupMemberInfo> {
         var cookie: ByteArray? = null
+        var pageCount = 0
         val memberDataResult = mutableListOf<GroupMemberInfo>()
         do {
             val resp = client.callService(FetchGroupMembers, FetchGroupMembers.Req(groupUin, cookie))
-            cookie = resp.cookie
+            val prevCookie = cookie
+            val nextCookie = resp.cookie?.takeIf { it.isNotEmpty() }
             memberDataResult += resp.memberDataList
-        } while (cookie != null)
+            if (nextCookie != null && prevCookie != null && nextCookie.contentEquals(prevCookie)) break
+            if (resp.memberDataList.isEmpty() && nextCookie != null) break
+            cookie = nextCookie
+            pageCount++
+        } while (cookie != null && pageCount < 500)
         client.config.identityResolver.recordAll(memberDataResult.map { it.uin to it.uid })
         return memberDataResult
     }

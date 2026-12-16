@@ -16,10 +16,10 @@ import org.ntqqrev.acidify.bot.FaceCatalogCache
 import org.ntqqrev.acidify.bot.PcBot
 import org.ntqqrev.acidify.bot.ReconnectPolicy
 import org.ntqqrev.acidify.bot.login
+import org.ntqqrev.acidify.deepsuki.DeepSukiSignProvider
 import org.ntqqrev.acidify.exception.UnexpectedUinException
 import org.ntqqrev.acidify.exception.UnstableNetworkException
 import org.ntqqrev.acidify.exception.WtLoginException
-import org.ntqqrev.acidify.deepsuki.DeepSukiSignProvider
 import org.ntqqrev.acidify.spi.AndroidUrlSignProvider
 import org.ntqqrev.acidify.spi.LagrangeUrlSignProvider
 import org.ntqqrev.yogurt.YogurtApp.config
@@ -92,6 +92,10 @@ fun Application.initializeBot(): Bot<*> {
     return bot
 }
 
+private fun readInteractiveLineOrThrow(promptName: String): String =
+    readlnOrNull()?.trim()
+        ?: error("标准输入已关闭，无法读取 $promptName（Docker 环境请配置 stdin_open: true 与 tty: true 并通过 docker attach 输入）")
+
 @Suppress("UNCHECKED_CAST")
 suspend fun Application.runBotLogin() {
     val bot = dependencies.resolve<Bot<*>>()
@@ -117,37 +121,40 @@ suspend fun Application.runBotLogin() {
                 )
                 throw e
             } finally {
-                // 二维码是敏感登录凭据，登录结束（无论成败）立即清理落盘文件。
                 cleanupQrCodeFile()
             }
         }
 
         is AndroidAuthApi -> {
             val androidBot = bot as AndroidBot
-            try {
-                androidBot.login(
-                    onRequireCaptchaTicket = { captchaUrl ->
-                        val query = captchaUrl.substringAfter("?", "").replace("uin=0", "uin=${config.protocol.uin}")
-                        t.println("https://yogurt-captcha.ntqqrev.org/?$query")
-                        t.println("请打开网页完成验证码后输入 Ticket，并按 Enter 提交：")
-                        readln().trim()
-                    },
-                    onRequireSmsCode = { countryCode, phone, smsUrl ->
-                        t.println("短信已发送到 $countryCode-$phone，请输入收到的验证码，并按 Enter 提交。")
-                        t.println("若未收到验证码，可打开下方链接完成手动验证后直接按 Enter 继续：")
-                        t.println(smsUrl)
-                        readln().trim()
-                    },
-                )
-            } catch (e: UnstableNetworkException) {
-                t.println("触发 code=237，请打开手动验证链接完成后按 Enter 重试：")
-                t.println(e.manualVerifyUrl)
-                val _ = readlnOrNull()
-                runBotLogin()
-                return
-            } catch (e: WtLoginException) {
-                t.println(TextColors.red("${e.tag} (code=${e.code})：${e.msg}"))
-                throw e
+            while (true) {
+                try {
+                    androidBot.login(
+                        onRequireCaptchaTicket = { captchaUrl ->
+                            val query = captchaUrl.substringAfter("?", "").replace("uin=0", "uin=${config.protocol.uin}")
+                            t.println("https://yogurt-captcha.ntqqrev.org/?$query")
+                            t.println("请打开网页完成验证码后输入 Ticket，并按 Enter 提交：")
+                            readInteractiveLineOrThrow("验证码 Ticket")
+                        },
+                        onRequireSmsCode = { countryCode, phone, smsUrl ->
+                            val target = listOf(countryCode, phone).filter { it.isNotEmpty() }.joinToString("-")
+                            t.println("短信已发送到 ${target.ifEmpty { "绑定手机" }}，请输入收到的验证码，并按 Enter 提交。")
+                            if (smsUrl.isNotEmpty()) {
+                                t.println("若未收到验证码，可打开下方链接完成手动验证后直接按 Enter 继续：")
+                                t.println(smsUrl)
+                            }
+                            readInteractiveLineOrThrow("短信验证码")
+                        },
+                    )
+                    break
+                } catch (e: UnstableNetworkException) {
+                    t.println("触发 code=237，请打开手动验证链接完成后按 Enter 重试：")
+                    t.println(e.manualVerifyUrl)
+                    val _ = readInteractiveLineOrThrow("手动验证确认")
+                } catch (e: WtLoginException) {
+                    t.println(TextColors.red("${e.tag} (code=${e.code})：${e.msg}"))
+                    throw e
+                }
             }
         }
     }
@@ -157,3 +164,4 @@ suspend fun Application.runBotLogin() {
     }
     logger.i { "登录成功：uin=${bot.client.uin}, uid=${bot.client.uid}" }
 }
+

@@ -34,25 +34,29 @@ internal class EntityCache<K, V>(
     }
 
     suspend fun update() {
-        val deferred = CompletableDeferred<Unit>()
-        if (!inFlight.compareAndSet(expect = null, update = deferred)) {
-            // Another update is in progress; wait for it to finish instead of
-            // returning immediately with potentially stale data.
-            inFlight.value?.await()
-            return
-        }
-        try {
-            mutex.withLock {
-                val fetched = fetchAll()
-                entries.value = fetched
-                initialized.value = true
+        while (true) {
+            val existing = inFlight.value
+            if (existing != null) {
+                existing.await()
+                return
             }
-            deferred.complete(Unit)
-        } catch (e: Throwable) {
-            deferred.completeExceptionally(e)
-            throw e
-        } finally {
-            inFlight.compareAndSet(expect = deferred, update = null)
+            val deferred = CompletableDeferred<Unit>()
+            if (inFlight.compareAndSet(expect = null, update = deferred)) {
+                try {
+                    mutex.withLock {
+                        val fetched = fetchAll()
+                        entries.value = fetched
+                        initialized.value = true
+                    }
+                    deferred.complete(Unit)
+                } catch (e: Throwable) {
+                    deferred.completeExceptionally(e)
+                    throw e
+                } finally {
+                    val _ = inFlight.compareAndSet(expect = deferred, update = null)
+                }
+                return
+            }
         }
     }
 
@@ -89,3 +93,4 @@ internal class EntityCache<K, V>(
         }
     }
 }
+

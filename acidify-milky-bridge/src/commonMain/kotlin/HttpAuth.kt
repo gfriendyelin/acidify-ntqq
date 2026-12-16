@@ -5,19 +5,16 @@ import io.ktor.server.application.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 
-/**
- * 统一的 HTTP 鉴权：
- * - 配置了 accessToken 时，校验 `Authorization: Bearer <token>`（常数时间比较）；
- *   allowQueryToken=true 时额外接受 `access_token` 查询参数（供浏览器原生
- *   EventSource/WebSocket 使用，它们无法自定义请求头）；
- * - 未配置 accessToken 时，仅放行 Host 为本机地址的同源请求（拒绝浏览器跨域调用
- *   与 DNS rebinding），避免默认配置下任意网页控制本机 Bot。
- */
 context(ctx: MilkyContext)
 public fun Route.configureHttpAuth(allowQueryToken: Boolean = false) {
     val _ = install(createRouteScopedPlugin("MilkyHttpAuth") {
         onCall { call ->
-            val logger = ctx.bot.client.createLogger("HttpAuthPlugin")
+            val bot = ctx.botOrNull
+            if (bot == null) {
+                call.respond(HttpStatusCode.ServiceUnavailable)
+                return@onCall
+            }
+            val logger = bot.client.createLogger("HttpAuthPlugin")
             if (ctx.httpAccessToken.isNotEmpty()) {
                 val provided = call.request.headers[HttpHeaders.Authorization].orEmpty()
                 val headerOk = constantTimeEquals(provided, "Bearer ${ctx.httpAccessToken}")
@@ -30,7 +27,9 @@ public fun Route.configureHttpAuth(allowQueryToken: Boolean = false) {
                     call.respond(HttpStatusCode.Unauthorized)
                 }
             } else if (!isLocalHostRequest(call) || !isSameOriginRequest(call)) {
-                logger.i { "${call.request.local.remoteAddress} 非本机或跨域请求被拒绝（未配置 accessToken，仅允许本机同源访问）" }
+                logger.i {
+                    "${call.request.local.remoteAddress} 非本机回环或跨域请求被拒绝（未配置 accessToken 时仅允许 127.0.0.1/::1 同源访问；跨机或 Docker 映射请配置 accessToken）"
+                }
                 call.respond(HttpStatusCode.Forbidden)
             }
         }
@@ -50,7 +49,6 @@ internal fun constantTimeEquals(a: String, b: String): Boolean {
 }
 
 private fun isSameOriginRequest(call: ApplicationCall): Boolean {
-    // 非浏览器客户端（curl 等）不带 Origin，视为本地可信调用
     val origin = call.request.headers[HttpHeaders.Origin] ?: return true
     if (origin == "null") return false
     val originUrl = try {
@@ -70,19 +68,46 @@ private fun isSameOriginRequest(call: ApplicationCall): Boolean {
     return requestAuthority == originAuthority
 }
 
-context(ctx: MilkyContext)
 private fun isLocalHostRequest(call: ApplicationCall): Boolean {
-    // Origin 与 Host 都可被攻击者控制（DNS rebinding：恶意域名解析到 127.0.0.1 后
-    // 两者天然相等），因此空 token 时还要求 Host 的主机名确属本机白名单。
+    // 必须同时满足：1. 真实 TCP 对端 IP 属于本机回环；2. Host 头属于本机回环（防浏览器 DNS rebinding）
+    if (!isLoopbackSocketAddress(call.request.local.remoteAddress)) return false
     val hostHeader = call.request.headers[HttpHeaders.Host] ?: return false
     val host = extractHostname(hostHeader)?.lowercase() ?: return false
-    val configuredHost = ctx.httpHost.lowercase()
-    if (configuredHost.isNotEmpty() && configuredHost != "0.0.0.0" && configuredHost != "::" &&
-        host == configuredHost
-    ) return true
     if (host == "localhost" || host.endsWith(".localhost")) return true
-    if (host == "::1" || host == "0:0:0:0:0:0:0:1") return true
-    val parts = host.split(".")
+    return isLoopbackIpLiteral(host)
+}
+
+private fun isLoopbackSocketAddress(rawAddress: String): Boolean {
+    val trimmed = rawAddress.trim().removePrefix("/")
+    if (trimmed.isEmpty()) return false
+    val ipPart = when {
+        trimmed.startsWith("[") -> {
+            val end = trimmed.indexOf(']')
+            if (end < 0) return false
+            trimmed.substring(1, end)
+        }
+
+        trimmed.count { it == ':' } == 1 -> trimmed.substringBefore(':')
+        else -> trimmed
+    }.substringBefore('%').lowercase()
+
+    return isLoopbackIpLiteral(ipPart)
+}
+
+private fun isLoopbackIpLiteral(ip: String): Boolean {
+    if (ip == "::1" || ip == "0:0:0:0:0:0:0:1" || ip == "0000:0000:0000:0000:0000:0000:0000:0001") {
+        return true
+    }
+    if (ip.startsWith("::ffff:")) {
+        val mapped = ip.removePrefix("::ffff:")
+        if (mapped == "7f00:1" || mapped == "7f00:0001") return true
+        return isIpv4Loopback(mapped)
+    }
+    return isIpv4Loopback(ip)
+}
+
+private fun isIpv4Loopback(ip: String): Boolean {
+    val parts = ip.split(".")
     return parts.size == 4 && parts[0] == "127" &&
         parts.all { part -> part.toIntOrNull()?.let { it in 0..255 } == true }
 }
@@ -131,3 +156,4 @@ private fun normalizeAuthority(authority: String, defaultPort: Int): String? {
     if (host.isEmpty()) return null
     return if (port == defaultPort) host.lowercase() else "${host.lowercase()}:$port"
 }
+

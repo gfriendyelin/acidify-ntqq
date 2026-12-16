@@ -17,10 +17,6 @@ import org.ntqqrev.acidify.spi.FaceDetailProvider
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
 
-/**
- * Mutex-protected in-memory [FaceDetailProvider] backed by [org.ntqqrev.acidify.api.FaceApi.fetchSystemFaces],
- * with optional periodic background refresh.
- */
 public class FaceCatalogCache(
     private val refreshInterval: Duration? = 1.hours,
 ) : FaceDetailProvider {
@@ -51,7 +47,6 @@ public class FaceCatalogCache(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    // Best-effort lazy initialization; core falls back to FetchFaceDetail if needed.
                 }
             }
         }
@@ -74,26 +69,30 @@ public class FaceCatalogCache(
 
     public suspend fun refresh() {
         val client = clientRef.value ?: return
-        val deferred = CompletableDeferred<Unit>()
-        if (!inFlight.compareAndSet(expect = null, update = deferred)) {
-            // Another refresh is in progress; wait for it to finish instead of
-            // returning immediately with potentially stale data.
-            inFlight.value?.await()
-            return
-        }
-        try {
-            mutex.withLock {
-                val faces = client.faces.fetchSystemFaces()
-                val mapped = faces.associateBy { it.qSid }
-                entries.value = mapped
-                initialized.value = true
+        while (true) {
+            val existing = inFlight.value
+            if (existing != null) {
+                existing.await()
+                return
             }
-            deferred.complete(Unit)
-        } catch (e: Throwable) {
-            deferred.completeExceptionally(e)
-            throw e
-        } finally {
-            inFlight.compareAndSet(expect = deferred, update = null)
+            val deferred = CompletableDeferred<Unit>()
+            if (inFlight.compareAndSet(expect = null, update = deferred)) {
+                try {
+                    mutex.withLock {
+                        val faces = client.faces.fetchSystemFaces()
+                        val mapped = faces.associateBy { it.qSid }
+                        entries.value = mapped
+                        initialized.value = true
+                    }
+                    deferred.complete(Unit)
+                } catch (e: Throwable) {
+                    deferred.completeExceptionally(e)
+                    throw e
+                } finally {
+                    val _ = inFlight.compareAndSet(expect = deferred, update = null)
+                }
+                return
+            }
         }
     }
 
@@ -134,3 +133,4 @@ public class FaceCatalogCache(
         }
     }
 }
+

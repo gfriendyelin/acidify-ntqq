@@ -23,16 +23,13 @@ import org.ntqqrev.acidify.exception.ServiceException
 import org.ntqqrev.acidify.model.AndroidSessionStore
 import org.ntqqrev.acidify.model.PcSessionStore
 
-/**
- * Supervises transport disconnections on [Bot.client] and performs exponential-backoff
- * reconnection and session reactivation according to [BotConfig.reconnectPolicy].
- */
 public class ReconnectSupervisor internal constructor(
     private val bot: Bot<*>,
 ) {
     private val logger = bot.client.createLogger("ReconnectSupervisor")
     private val shutdownRequested = atomic(false)
     private val wasOnline = atomic(false)
+    private val internalDisconnectDepth = atomic(0)
     private val stateMonitorJob = atomic<Job?>(null)
     private val eventMonitorJob = atomic<Job?>(null)
     private val reconnectJob = atomic<Job?>(null)
@@ -73,6 +70,7 @@ public class ReconnectSupervisor internal constructor(
 
     public suspend fun stop() {
         shutdownRequested.value = true
+        pendingDisconnect.value = null
         reconnectJob.getAndSet(null)?.cancelAndJoin()
         eventMonitorJob.getAndSet(null)?.cancelAndJoin()
         stateMonitorJob.getAndSet(null)?.cancelAndJoin()
@@ -82,7 +80,7 @@ public class ReconnectSupervisor internal constructor(
         scope: CoroutineScope,
         event: ProtocolEvent.Disconnected,
     ) {
-        if (shutdownRequested.value) return
+        if (shutdownRequested.value || internalDisconnectDepth.value > 0) return
 
         val policy = bot.botConfig.reconnectPolicy
         if (!event.reconnectable || !wasOnline.value || !policy.enabled) {
@@ -94,11 +92,7 @@ public class ReconnectSupervisor internal constructor(
         }
 
         if (reconnectJob.value?.isActive == true) {
-            // 重连循环仍在运行（含 Success 收尾阶段）：记录事件，由循环收尾时复查，
-            // 避免收尾期间掉线被忽略导致永久离线。
             pendingDisconnect.value = event
-            // 复查：job 可能恰好在存入前后完成。若已完成则与收尾 drain 原子竞争，
-            // 拿到事件的一方负责处理，保证事件不滞留也不被处理两次。
             if (reconnectJob.value?.isActive == true) return
             if (pendingDisconnect.getAndSet(null) == null) return
         }
@@ -108,9 +102,9 @@ public class ReconnectSupervisor internal constructor(
             runReconnectLoop(event.reason, event.cause)
         }
         job.invokeOnCompletion { cause ->
-            // 正常收尾后仍可能有掉线事件落在 Success 分支 drain 之后、job 完成之前
-            // 的窗口里，这里补一次 drain；getAndSet 保证与 onDisconnected 的复查互斥。
-            if (cause == null && !shutdownRequested.value) {
+            // 仅当重连成功恢复在线状态（wasOnline 仍为 true）且收尾瞬间又发生新掉线时才补处理；
+            // 若重连以 PermanentFailure 或耗尽次数终止（wasOnline 已置 false），绝不再重启循环。
+            if (cause == null && !shutdownRequested.value && wasOnline.value) {
                 val pending = pendingDisconnect.getAndSet(null)
                 if (pending != null) {
                     val _ = scope.launch { onDisconnected(scope, pending) }
@@ -133,6 +127,8 @@ public class ReconnectSupervisor internal constructor(
         while (currentCoroutineContext().isActive && !shutdownRequested.value) {
             val maxAttempts = policy.maxAttempts
             if (maxAttempts != null && attempt >= maxAttempts) {
+                wasOnline.value = false
+                pendingDisconnect.value = null
                 logger.e(lastCause) { "Reconnect exhausted $maxAttempts attempts: $lastReason" }
                 bot.emitEvent(BotEvent.Offline(lastReason, lastCause))
                 return
@@ -158,7 +154,6 @@ public class ReconnectSupervisor internal constructor(
                             return
                         }
                         if (bot.client.connectionState.value is ConnectionState.Disconnected) {
-                            // 收尾期间再次掉线：重置退避，继续重连。
                             lastReason = pending.reason
                             lastCause = pending.cause
                             attempt = 0
@@ -170,6 +165,8 @@ public class ReconnectSupervisor internal constructor(
                 }
 
                 is ReconnectOutcome.PermanentFailure -> {
+                    wasOnline.value = false
+                    pendingDisconnect.value = null
                     logger.e(outcome.cause) { "Reconnect aborted: ${outcome.reason}" }
                     bot.emitEvent(BotEvent.Offline(outcome.reason, outcome.cause))
                     return
@@ -184,20 +181,37 @@ public class ReconnectSupervisor internal constructor(
         }
     }
 
-    private suspend fun attemptReconnect(): ReconnectOutcome {
-        val client = bot.client
-        return try {
-            if (client.connectionState.value !is ConnectionState.Disconnected) {
-                client.disconnect("Reconnecting")
-            }
-            client.connect()
-            when (val auth = client.auth) {
-                is PcAuthApi -> reconnectPc(client, auth)
-                is AndroidAuthApi -> reconnectAndroid(client, auth)
+    private suspend fun disconnectSilently(reason: String) {
+        val _ = internalDisconnectDepth.incrementAndGet()
+        try {
+            if (bot.client.connectionState.value !is ConnectionState.Disconnected) {
+                bot.client.disconnect(reason)
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: Exception) {
+        } finally {
+            val _ = internalDisconnectDepth.decrementAndGet()
+        }
+    }
+
+    private suspend fun attemptReconnect(): ReconnectOutcome {
+        val client = bot.client
+        return try {
+            disconnectSilently("Reconnecting")
+            client.connect()
+            val outcome = when (val auth = client.auth) {
+                is PcAuthApi -> reconnectPc(client, auth)
+                is AndroidAuthApi -> reconnectAndroid(client, auth)
+            }
+            if (outcome !is ReconnectOutcome.Success) {
+                disconnectSilently("Reconnect auth failed")
+            }
+            outcome
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            disconnectSilently("Reconnect failed")
             ReconnectOutcome.TransientFailure(
                 reason = e.message ?: "Reconnect failed",
                 cause = e,
@@ -241,7 +255,6 @@ public class ReconnectSupervisor internal constructor(
             }
 
             is TicketRenewalResult.Rejected -> {
-                // 明确提示需要重新扫码登录，保留 encryptedA1 便于下次手动重试
                 ReconnectOutcome.PermanentFailure(
                     "需要重新扫码登录：票据续期被拒绝 (${renewal.code}): ${renewal.title} - ${renewal.message}",
                 )
@@ -261,9 +274,7 @@ public class ReconnectSupervisor internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: OnlineException) {
-                // Existing A2 rejected; fall through to password login.
             } catch (_: ServiceException) {
-                // Existing A2 expired; fall through to password login.
             }
         }
 
@@ -302,3 +313,4 @@ public class ReconnectSupervisor internal constructor(
         ) : ReconnectOutcome
     }
 }
+
